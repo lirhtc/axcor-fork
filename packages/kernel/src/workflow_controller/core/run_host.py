@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from workflow_controller.config.settings import LoopConfig, SessionConfig
+from workflow_controller.core.process_manager import ProcessManager
 from workflow_controller.core.resource_groups import ActivationReceipt
 from workflow_controller.core.workflow_store import SQLiteWorkflowStore, WorkflowStore
 from workflow_controller.plugin import run_driver
@@ -121,6 +122,7 @@ class RunHost:
         self._supervised: dict[
             str, set[asyncio.Task[None]]
         ] = {}  # run_id → 在途出生/重启任务集（收尾扫掠前排空）
+        self.process_manager = ProcessManager()
         self._processes: dict[
             str, dict[str, _ProcEntry]
         ] = {}  # run_id → run 键进程注册表（spawn 落定后写入）
@@ -301,11 +303,13 @@ class RunHost:
         回投；组杀（暂停/停止/超时清理）在退出标记上记 plane_killed。
         """
         proc_id = f"p{next(self._proc_seq)}"
+        self.process_manager.register(run_id, proc_id, context)
         task = asyncio.create_task(
             self._spawn_process(proc_id, run_id, cmd, cwd, env, context, stream),
             name=f"run-proc:{run_id}",
         )
         self._spawn_tasks.setdefault(run_id, set()).add(task)
+        task.add_done_callback(lambda _: self.process_manager.settle(proc_id))
         task.add_done_callback(functools.partial(self._drop_task, self._spawn_tasks, run_id))
         return proc_id
 
@@ -332,6 +336,7 @@ class RunHost:
         受害者先记组杀标记，退出通知据此带 plane_killed（驱动区分组杀
         与外部信号死亡，不凭 rc 符号推断）。
         """
+        self.process_manager.request_stop(run_id, context)
         await self.drain_process_spawns(run_id, STOP_DRAIN_TIMEOUT_S)
         entries = self._processes.get(run_id)
         if not entries:
@@ -341,6 +346,15 @@ class RunHost:
             for proc_id, entry in list(entries.items())
             if context is None or entry.context == context
         ]
+        await self._terminate(run_id, victims)
+
+    def processes_quiet(self, run_id: str) -> bool:
+        return not self.process_manager.pending(run_id) and all(
+            entry.returncode is not None for entry in self._processes.get(run_id, {}).values()
+        )
+
+    async def _terminate(self, run_id: str, victims: list[tuple[str, _ProcEntry]]) -> None:
+        entries = self._processes.get(run_id, {})
         for proc_id, entry in victims:
             # 已退出的残留条目不再打标记——其退出通知早已发出，打了无人消费
             if entry.returncode is None:
@@ -355,7 +369,8 @@ class RunHost:
         for _, entry in victims:
             self._signal_group(entry.proc, signal.SIGKILL)
         receipts = await asyncio.gather(
-            *(e.proc.wait() for _, e in victims), return_exceptions=True
+            *(asyncio.wait_for(e.proc.wait(), timeout=KILL_GRACE_S) for _, e in victims),
+            return_exceptions=True,
         )
         for (proc_id, entry), rc in zip(victims, receipts, strict=True):
             # 孙进程 setsid 逃逸组杀仍握 stdout 写端时读循环永不 EOF——
@@ -364,9 +379,11 @@ class RunHost:
             if not isinstance(rc, BaseException):
                 entry.returncode = rc
                 self._notify_process_exit_once(run_id, proc_id, entry.context, rc)
-        for proc_id, _ in victims:
-            entries.pop(proc_id, None)
-        if not entries:
+            if entry.returncode is not None:
+                entries.pop(proc_id, None)
+            else:
+                logger.warning("run %s 进程 %s 退出未确认，保留句柄", run_id, proc_id)
+        if not entries and self._processes.get(run_id) is entries:
             self._processes.pop(run_id, None)
 
     def arm_timer(self, run_id: str, timer_id: str, delay_s: float) -> None:
@@ -378,17 +395,20 @@ class RunHost:
             self._fire_timer,
             run_id,
             timer_id,
+            self.process_manager.arm(run_id, timer_id),
         )
 
     def cancel_timer(self, run_id: str, timer_id: str) -> None:
         """取消定时器（不存在或已触发 = 幂等 no-op）。"""
+        self.process_manager.cancel(run_id, timer_id)
         handle = self._timers.get(run_id, {}).pop(timer_id, None)
         if handle is not None:
             handle.cancel()
 
     def cancel_run_timers(self, run_id: str) -> None:
         """清 run 名下全部在途定时器（终态收尾用）。"""
-        for handle in self._timers.pop(run_id, {}).values():
+        for timer_id, handle in self._timers.pop(run_id, {}).items():
+            self.process_manager.cancel(run_id, timer_id)
             handle.cancel()
 
     async def read_artifact(
@@ -626,6 +646,8 @@ class RunHost:
             self._collect_output(run_id, proc_id, entry, stream, capture),
             name=f"run-proc-out:{run_id}:{proc_id}",
         )
+        if self.process_manager.settle(proc_id):
+            await self._terminate(run_id, [(proc_id, entry)])
 
     async def _handle_spawn_failure(
         self,
@@ -924,8 +946,10 @@ class RunHost:
         """run 键事件的落库门面（单库直写）。"""
         return self._orch.event_router.default_store
 
-    def _fire_timer(self, run_id: str, timer_id: str) -> None:
+    def _fire_timer(self, run_id: str, timer_id: str, version: int) -> None:
         """到期回调：出表后经通知 FIFO 回投（事件循环内同步安全）。"""
+        if not self.process_manager.consume(run_id, timer_id, version):
+            return
         self._timers.get(run_id, {}).pop(timer_id, None)
         # 经模块限定引用，避免与 graph engine 的同名动作导入形成整段重复
         self._notifier(run_id, run_driver.TimerFired(timer_id=timer_id))
