@@ -20,6 +20,7 @@ import json
 import logging
 from typing import TYPE_CHECKING, Any
 
+from workflow_controller.session.events import COMPLETED_STOP_REASONS, FAILED_STOP_REASONS
 from workflow_controller.session.session import Session, SessionState
 
 if TYPE_CHECKING:
@@ -36,7 +37,9 @@ class SessionPool:
         self._configs: dict[str, SessionConfig] = {}
         self._event_router: Any = None  # EventStoreRouter, set via set_event_router()
         # session 创建入口回调（run 归属铸造）：一切创建路径（含 import/重建旁路）都过这里
-        self._affiliation_hook: Callable[[Session, SessionConfig], Awaitable[None]] | None = None
+        self._affiliation_hook: Callable[[Session, SessionConfig, dict], Awaitable[bool]] | None = (
+            None
+        )
 
     @staticmethod
     def _roster_fields(session: Session) -> dict[str, Any]:
@@ -117,10 +120,17 @@ class SessionPool:
         if self._affiliation_hook is not None:
             try:
                 roster_persisted = await self._affiliation_hook(session, config, roster)
+            except asyncio.CancelledError:
+                self.remove(session.id)
+                raise
             except Exception:
                 logger.exception("run 归属铸造失败（session=%s）", session.id)
         if not roster_persisted:
-            await self._persist_session(session)
+            try:
+                await self._persist_session(session)
+            except asyncio.CancelledError:
+                self.remove(session.id)
+                raise
         return session
 
     def get(self, session_id: str) -> Session | None:
@@ -180,7 +190,22 @@ class SessionPool:
             await session.inject_feedback(feedback)
 
     async def stop_all(self) -> None:
-        await asyncio.gather(*(self.stop(sid) for sid in list(self._sessions)))
+        """关停时保留已完成和已失败的结局，活动会话仍走完整停止。"""
+        await asyncio.gather(*(self._shutdown_one(session) for session in self.list_sessions()))
+
+    async def _shutdown_one(self, session: Session) -> None:
+        """历史记录不重写，本进程运行过的终态按当前结果落库。"""
+        if (
+            session.loop_status == "no"
+            and session.stop_reason in COMPLETED_STOP_REASONS | FAILED_STOP_REASONS
+            and not session.is_query_active
+            and session.driver is None
+        ):
+            # resume 可能只写过 running；驱动错误还可能只更新了内存。
+            if session.activated:
+                await self._persist_session(session)
+            return
+        await self.stop(session.id)
 
     def list_sessions(self) -> list[Session]:
         return list(self._sessions.values())
@@ -314,14 +339,9 @@ def _apply_entry_fields(session: Session, entry: dict[str, Any], active_seconds:
             session.final_loop_status = LoopStatus(fls)
     session.last_stop_reason = entry.get("last_stop_reason") or "user_stop"
     session.retry_count = entry.get("retry_count") or 0
-    # 崩溃遗留的 running 没有存活 runtime；归一为可恢复断点，
-    # Run 驱动才能按原 native_session_id 续跑，而不会误生新成员。
-    if (entry.get("state") or "").lower() == "running":
-        session.loop_status = "no"
-        session.stop_reason = "user_pause"
-    else:
-        session.loop_status = entry.get("loop_status") or "no"
-        session.stop_reason = entry.get("stop_reason")
+    session.restore_loop(
+        entry.get("state") or "", entry.get("loop_status"), entry.get("stop_reason")
+    )
     session.loop_hold = entry.get("loop_hold")
     session.birth_handoff_doc = entry.get("birth_handoff_doc")
     session.result = entry.get("result")
