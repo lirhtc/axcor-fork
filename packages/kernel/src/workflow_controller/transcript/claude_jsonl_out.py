@@ -48,26 +48,29 @@ logger = logging.getLogger(__name__)
 _THINKING_WRAP = "<thinking>{}</thinking>"
 
 
+def read_opencode_lines(db_path: Path, session_id: str) -> list[dict]:
+    """Read and convert ordered records using the same codec as bundle exports."""
+    with db_path.open("rb"):
+        pass  # Report missing files and permission errors separately from SQLite errors.
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        conn.row_factory = sqlite3.Row
+        interactions = read_session(conn, session_id)
+    finally:
+        conn.close()
+    return _interactions_to_lines(interactions) if interactions else []
+
+
 def write_opencode_session(db_path: Path, session_id: str, out_path: Path) -> bool:
     """opencode.db 会话转换为 claude-jsonl；会话不在库内返回 False。"""
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        conn.row_factory = sqlite3.Row
-    except sqlite3.Error:
-        return False
-    try:
-        interactions = read_session(conn, session_id)
+        lines = read_opencode_lines(db_path, session_id)
     except Exception:
         return False
-    finally:
-        conn.close()
-    if not interactions:
+    if not lines:
         return False
     out_path.write_text(
-        "".join(
-            json.dumps(line, ensure_ascii=False) + "\n"
-            for line in _interactions_to_lines(interactions)
-        ),
+        "".join(json.dumps(line, ensure_ascii=False) + "\n" for line in lines),
         encoding="utf-8",
     )
     return True

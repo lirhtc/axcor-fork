@@ -46,11 +46,7 @@ from workflow_controller.plugin.run_export import (
     synthetic_member_id,
 )
 from workflow_controller.store.run_events_cursor import RunEventsCursor
-from workflow_controller.transcript import (
-    resolve_roster_source,
-    write_opencode_session,
-    write_opencode_subagents,
-)
+from workflow_controller.transcript.reader import TranscriptReader
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -247,12 +243,8 @@ class RunExportService:
         unit_dir = sessions_root / f"{native}.native"
         unit_dir.mkdir(parents=True, exist_ok=True)
         jsonl_path = unit_dir / f"{native}.jsonl"
-        if source.kind in {"claude-jsonl", "codex-jsonl"}:
-            written = source.path.is_file()
-            if written:
-                shutil.copyfile(source.path, jsonl_path)
-        else:
-            written = write_opencode_session(source.path, native, jsonl_path)
+        reader = TranscriptReader(native, source)
+        written = reader.export(jsonl_path)
         if not written:
             # 缺席不留空单元目录（完整性降级由调用方置 location=null）
             shutil.rmtree(unit_dir, ignore_errors=True)
@@ -263,7 +255,7 @@ class RunExportService:
                 "version": 1,
                 "data": {
                     "producer": "workflow-controller-run-export",
-                    "framework": source.framework,
+                    "framework": reader.source.framework,
                     "sid": native,
                 },
             }
@@ -272,10 +264,7 @@ class RunExportService:
             json.dumps(meta, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
-        if source.kind == "opencode-db":
-            # 子代理会话（task 派发的 subagent）随父会话一并落 subagents/，
-            # 供 Insight 关联「执行正文」——否则 task 调用指向的子会话 ID 无处可寻
-            write_opencode_subagents(source.path, native, unit_dir)
+        reader.export_subagents(unit_dir)
         return True
 
     async def export_run(
@@ -714,8 +703,8 @@ class RunExportService:
             native = member["sessionId"]
             row = native_roster.get(native)
             try:
-                source = (
-                    resolve_roster_source(
+                reader = (
+                    TranscriptReader.from_roster(
                         row,
                         self._default_runtime,
                         scan_user_homes=self._scan_user_homes,
@@ -724,8 +713,8 @@ class RunExportService:
                     else None
                 )
             except ValueError:
-                source = None
-            if source is None or not self._write_session_unit(native, source, sessions_root):
+                reader = None
+            if reader is None or not self._write_session_unit(native, reader.source, sessions_root):
                 member["location"] = None
                 missing.append(native)
                 ok = False

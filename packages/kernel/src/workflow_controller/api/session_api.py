@@ -35,10 +35,10 @@ from workflow_controller.core.runs import RunKind, RunNotFoundError
 from workflow_controller.driver.anthropic_http import AnthropicHttpClient
 from workflow_controller.driver.opencode import _resolve_opencode_db_path
 from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
+from workflow_controller.transcript.reader import TranscriptReader
 from workflow_controller.transcript.sources import (
     claude_config_dirs,
     resolve_claude_session_path,
-    resolve_transcript_source,
 )
 
 logger = logging.getLogger(__name__)
@@ -687,7 +687,7 @@ class SessionAPI:
             env = dict(env_overrides or {})
             if cwd:
                 env.setdefault("PWD", cwd)
-            source = resolve_transcript_source(
+            reader = TranscriptReader.from_context(
                 native_id,
                 runtime=runtime,
                 cwd=cwd,
@@ -696,10 +696,7 @@ class SessionAPI:
                 codex_subscription_home=context["codex_subscription_home"],
                 cli_wrapper=context["cli_wrapper"],
             )
-            if source is None:
-                return {"ok": False, "error": f"No transcript source for runtime {runtime}"}
-            if not source.path.is_file():
-                return {"ok": False, "error": f"Transcript file not found for session {native_id}"}
+            source = reader.locate()
         except (TypeError, ValueError, OSError) as exc:
             return {"ok": False, "error": str(exc)}
         return {
