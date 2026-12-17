@@ -404,9 +404,7 @@ class TestPauseResume:
             run_id, "sleep 30", cwd=str(tmp_path), context="bash#1"
         )
         # 等 spawn 落定进注册表（kill 按注册表杀，未落定的 spawn 会漏杀）
-        await h.eventually(
-            lambda: bool(getattr(getattr(h.coord, "_host"), "_processes").get(run_id))
-        )
+        await h.eventually(lambda: bool(getattr(h.coord, "_host").process_infos(run_id)))
         await h.coord.pause_run(run_id)
         # 受理回执即消费（暂停期只排空控制通知）；被杀回执滞留 FIFO，
         # 恢复轮才进 decide——两条通道的消费先后在 timeline 里验
@@ -573,8 +571,8 @@ class TestPauseResume:
 
         # 在途进程不被杀：注册表条目还在，进程自然跑完（marker 落盘）
         await h.eventually(lambda: (tmp_path / "done.marker").exists())
-        procs = getattr(getattr(h.coord, "_host"), "_processes").get(run_id)
-        assert procs is not None and "bash#1" in {e.context for e in procs.values()}
+        procs = getattr(h.coord, "_host").process_infos(run_id)
+        assert "bash#1" in {e.context for e in procs}
         # 暂停档冻结决策循环：进程已死、回执已入队，仍滞留不进 decide
         await asyncio.sleep(0.1)
         assert driver.exits == []

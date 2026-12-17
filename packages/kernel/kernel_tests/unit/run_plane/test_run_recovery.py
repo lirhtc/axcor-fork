@@ -592,19 +592,18 @@ class TestShutdown:
         env = RecoveryEnv(tmp_path, SleeperFactory())
         run_id = await env.start_run()
 
+        host = getattr(env.coord, "_host")
+
         async def _p1_registered() -> bool:
-            return bool(
-                (getattr(getattr(env.coord, "_host"), "_processes").get(run_id) or {}).get("p1")
-            )
+            return any(info.proc_id == "p1" for info in host.process_infos(run_id))
 
         await _until(_p1_registered, "关停前 run 键进程未落注册表")
-        pid = getattr(getattr(env.coord, "_host"), "_processes")[run_id]["p1"].proc.pid
+        manager = getattr(host, "_processes")
+        pid = getattr(manager, "_processes")[run_id]["p1"].proc.pid
 
         await env.coord.shutdown()
 
-        assert not getattr(getattr(env.coord, "_host"), "_processes").get(
-            run_id
-        )  # 注册表已随杀进程回收
+        assert not host.process_infos(run_id)  # 注册表已随杀进程回收
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)  # OS 级确认：进程确已死亡
         run = await env.store.get(run_id)
