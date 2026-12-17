@@ -1,0 +1,29 @@
+{
+  "ids": {
+    "paused": "2809a4f6bb1a",
+    "completed": "711054eba610",
+    "failed": "c6e106a7e41b",
+    "running": "525e162a8983",
+    "pending": "12954f695a83"
+  },
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/api/v1/runs/2809a4f6bb1a/resume",
+      "body": {
+        "payload": 2
+      },
+      "status": 422
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/runs/2809a4f6bb1a/resume",
+      "body": {
+        "payload": {
+          "answer": "B"
+        }
+      },
+      "status": 202
+    }
+  ]
+}

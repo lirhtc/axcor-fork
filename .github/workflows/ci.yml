@@ -76,6 +76,12 @@ jobs:
           uv run lint-imports --no-cache
           uv run codespell $(git ls-files '*.md')
 
+      - name: 冻结 API 与行为兼容性
+        run: |
+          uv run python tests/compat/axcor/verify_axcor_compat.py .
+          uv run python tests/compat/axcor/verify_axcor_behavior.py .
+          uv run pytest -q @tests/compat/axcor/Axcor-行为回归用例.txt
+
       - name: 测试与架构门禁
         run: uv run pytest -q
 
