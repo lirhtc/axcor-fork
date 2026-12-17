@@ -41,6 +41,7 @@ from workflow_controller.core.checkpoints import (
     CheckpointTrigger,
     ScopeCheckpoint,
 )
+from workflow_controller.core.workspace.backend import GitWorkspaceBackend
 from workflow_controller.core.workspace.integration import (
     ConflictPolicy,
     IntegrationCoordinator,
@@ -179,11 +180,14 @@ class WorkspaceTreeRuntime:
         self.scope_tree = scope_tree
         self.oplog = oplog
         self.integration = integration
+        manifest = tree_manifest_of(config)
+        self.backend = GitWorkspaceBackend(repository, integration, manifest)
         self.manager = WorkspaceManager(
             repository=repository,
             scope_tree=scope_tree,
             oplog=oplog,
-            manifest=tree_manifest_of(config),
+            manifest=manifest,
+            backend=self.backend,
             integration_coordinator=integration,
             drain_background_writers=drain_background_writers,
             claims_enforce=config.claims_enforce,
@@ -245,7 +249,7 @@ class WorkspaceTreeRuntime:
         checkpoint_id = f"{scope.scope_id}:{trigger.value}:e{scope.scope_epoch}"
         # 分支取自工作区引用；根检出没有分支段
         workspace_branch = (
-            scope.workspace_ref.rpartition("|")[2] or None if scope.workspace_ref else None
+            self.backend.locate(scope.workspace_ref)[1] or None if scope.workspace_ref else None
         )
         await self.checkpoints.record(
             ScopeCheckpoint(

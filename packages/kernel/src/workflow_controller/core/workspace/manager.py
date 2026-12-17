@@ -33,7 +33,7 @@ __all__ = [
 ]
 
 from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -48,6 +48,7 @@ from workflow_controller.core.workspace.actions import (
     ScopeIntegrationRejected,
     ScopeWorkspacePrepared,
 )
+from workflow_controller.core.workspace.backend import GitWorkspaceBackend
 from workflow_controller.core.workspace.claims import (
     ClaimRejectedError,
     ClaimsRegistry,
@@ -67,7 +68,6 @@ from workflow_controller.core.workspace.oplog import (
     SagaOperation,
     operation_marker,
 )
-from workflow_controller.core.workspace.repository import ROOT_INTEGRATION_REF, ROOT_SEED_REF
 from workflow_controller.core.workspace.scope_tree import (
     INITIAL_EPOCH,
     AbandonedScope,
@@ -79,6 +79,7 @@ from workflow_controller.core.workspace.scope_tree import (
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 
+    from workflow_controller.core.workspace.backend import WorkspaceBackend
     from workflow_controller.core.workspace.integration import (
         IntegrationCoordinator,
         IntegrationSuccess,
@@ -207,9 +208,14 @@ class WorkspaceManager:
         integration_coordinator: IntegrationCoordinator,
         drain_background_writers: BackgroundDrainHook | None = None,
         claims_enforce: bool = False,
+        backend: WorkspaceBackend | None = None,
     ) -> None:
         """装配编排所需的记录、日志、清单、协调器、排空钩子与 claims 档位。"""
-        self._repository = repository
+        self._backend = (
+            backend
+            if backend is not None
+            else GitWorkspaceBackend(repository, integration_coordinator, manifest)
+        )
         self._tree = scope_tree
         self._oplog = oplog
         self._manifest = manifest
@@ -218,17 +224,6 @@ class WorkspaceManager:
         self._claims = ClaimsRegistry()
         self._claims_enforce = claims_enforce
         self._gates: dict[str, ScopeGate] = {}
-
-    @staticmethod
-    def _format_workspace_ref(workspace: ScopeWorkspace) -> str:
-        """工作区引用编码为「路径|分支」。"""
-        return f"{workspace.path.as_posix()}|{workspace.branch}"
-
-    @staticmethod
-    def _parse_workspace_ref(workspace_ref: str) -> tuple[Path, str]:
-        """解码「路径|分支」形式的工作区引用。"""
-        path, _, branch = workspace_ref.rpartition("|")
-        return Path(path), branch
 
     @staticmethod
     def _retract_cached_or_reject(
@@ -273,14 +268,12 @@ class WorkspaceManager:
         root_workspace_dir 显式指定根检出落点（默认根目录本身）：单会话
         树的原目录须保持基线不动，集成线检出落在树目录内的内部目录。
         """
-        refs = await self._repository.import_baseline(
-            writer_local_pathspecs=self._manifest.git_writer_local_specs(),
-        )
+        refs = await self._backend.initialize()
         await self._tree.create_root_scope(
             scope_id=scope_id,
             owner_ref=owner_ref,
             workspace_ref=(
-                root_workspace_dir if root_workspace_dir is not None else self._repository.root_dir
+                root_workspace_dir if root_workspace_dir is not None else self._backend.root_dir
             ).as_posix(),
             scope_base_commit=refs.seed_checkpoint,
             integration_base_commit=refs.integration_head,
@@ -422,7 +415,7 @@ class WorkspaceManager:
         record = await self._require_scope(scope_id)
         if record.scope_kind is ScopeKind.ROOT:
             raise WorkspaceManagerError("根作用域不可释放")
-        if record.state not in (ScopeState.INTEGRATED, ScopeState.DISCARDED):
+        if record.state not in (ScopeState.INTEGRATED, ScopeState.DISCARDED, ScopeState.RELEASED):
             raise WorkspaceManagerError(
                 f"作用域当前状态不可释放：{record.scope_id}（{record.state.value}）"
             )
@@ -456,7 +449,7 @@ class WorkspaceManager:
             or "|" not in scope.workspace_ref
         ):
             raise WorkspaceManagerError(f"产物副本无效或无权读取：{source.scope_id}")
-        directory, _ = self._parse_workspace_ref(scope.workspace_ref)
+        directory, _ = self._backend.locate(scope.workspace_ref)
         return directory
 
     def restore_claims(self, scope_id: str, claims: tuple[str, ...]) -> None:
@@ -545,7 +538,7 @@ class WorkspaceManager:
 
     async def current_integration_head(self) -> str | None:
         """当前集成线头；引用缺失返回 None。"""
-        return await self._repository.resolve_ref(ROOT_INTEGRATION_REF)
+        return await self._backend.current_head()
 
     async def _require_preparable_parent(
         self, request: PrepareScopeWorkspace
@@ -584,7 +577,7 @@ class WorkspaceManager:
         """父闸门内的建区段：落意图、建工作区、登记记录，随后收尾操作日志。"""
         epoch = existing.scope_epoch if existing is not None else INITIAL_EPOCH
         workspace_scope_key = f"{request.scope_key}-e{epoch}" if epoch > 1 else request.scope_key
-        base, materialize_from, materialize_specs = await self._prepare_base(request, parent)
+        base = await self._prepare_base(request, parent)
         await self._oplog.begin(
             client_op_id=request.client_op_id,
             op_kind="prepare_scope_workspace",
@@ -594,14 +587,13 @@ class WorkspaceManager:
             metadata={
                 "scope_id": request.scope_key,
                 "parent_scope_id": parent.scope_id,
-                "branch": self._repository.scope_branch_for(workspace_scope_key),
+                "branch": self._backend.copy_key(workspace_scope_key),
             },
         )
         workspace = await self._create_workspace_guarded(
             workspace_scope_key=workspace_scope_key,
             base=base,
-            materialize_from=materialize_from,
-            materialize_specs=materialize_specs,
+            from_root=parent.scope_kind is ScopeKind.ROOT,
             client_op_id=request.client_op_id,
             workspace_dir=request.workspace_dir,
         )
@@ -621,20 +613,19 @@ class WorkspaceManager:
             workspace_path=workspace.path.as_posix(),
         )
 
-    async def _prepare_base(
-        self, request: PrepareScopeWorkspace, parent: ScopeRecord
-    ) -> tuple[str, str | None, tuple[str, ...]]:
+    async def _prepare_base(self, request: PrepareScopeWorkspace, parent: ScopeRecord) -> str:
         """建区基线与物化来源：根下自集成线头建区并自 seed 物化，作用域下先落父侧未提交状态。"""
         if parent.scope_kind is ScopeKind.ROOT:
-            base = await self._repository.resolve_ref(ROOT_INTEGRATION_REF)
-            materialize_from = await self._repository.resolve_ref(ROOT_SEED_REF)
-            return base, materialize_from, self._manifest.git_materialize_specs()
+            base = await self._backend.current_head()
+            if base is None:
+                raise WorkspaceManagerError("集成线缺少根引用")
+            return base
         base = await self._coordinator.commit_pending_state(
             self._target_for(parent),
             exclude_pathspecs=self._manifest.git_scope_commit_exclude_specs(),
             message=f"parent state before preparing {request.scope_key}",
         )
-        return base, None, ()
+        return base
 
     async def _register_prepared_scope(
         self,
@@ -646,7 +637,7 @@ class WorkspaceManager:
         base: str,
     ) -> ScopeRecord:
         """建区落账：同键重建走代次尝试、首次建区先建记录行，随后登记工作区引用并激活。"""
-        workspace_ref = self._format_workspace_ref(workspace)
+        workspace_ref = self._backend.reference(workspace)
         if existing is not None:
             await self._tree.begin_attempt(
                 request.scope_key,
@@ -683,7 +674,7 @@ class WorkspaceManager:
         # 集成线回退推进了 root_epoch 时，若写者建区基线仍是当前集成头的祖先，
         # 说明其谱系未被撤回波及，照常以原基线放行；否则仍按旧根代次拒绝
         if record.root_epoch != self._tree.current_root_epoch:
-            root_head = await self._repository.resolve_ref(ROOT_INTEGRATION_REF)
+            root_head = await self._backend.current_head()
             if parent.scope_kind is not ScopeKind.ROOT or not await self._coordinator.is_ancestor(
                 record.integration_base_commit, root_head
             ):
@@ -818,7 +809,7 @@ class WorkspaceManager:
         self, targets: Sequence[RetractTarget], root_id: str
     ) -> _RetractionContext:
         """回退校验（全部只读）：解析线事实、核对根检出干净、逐目标校验并定回退点。"""
-        current_head = await self._repository.resolve_ref(ROOT_INTEGRATION_REF)
+        current_head = await self._backend.current_head()
         if current_head is None:
             raise WorkspaceManagerError("集成线引用缺失，无法回退")
         # 线事实一次解析共享：集成序（含各作用域的集成提交）与首父链
@@ -959,7 +950,7 @@ class WorkspaceManager:
         self, checkout: Path, *, head: str, expected_root_epoch: int
     ) -> None:
         """闸门内复核：头与根代次仍与校验时一致、根检出在排空后仍干净，否则拒绝。"""
-        if await self._repository.resolve_ref(ROOT_INTEGRATION_REF) != head:
+        if await self._backend.current_head() != head:
             raise WorkspaceManagerError("集成头在受理后发生变化，回退拒绝（分叉）")
         await self._tree.require_root_epoch(expected_root_epoch)
         # 根检出干净在排空后复核：排空只等后台写者到达可暂停点，其已
@@ -1075,8 +1066,7 @@ class WorkspaceManager:
         """
         if not record.workspace_ref or not record.integration_base_commit:
             raise WorkspaceManagerError(f"作用域缺少工作区或基线引用：{record.scope_id}")
-        _path, branch = self._parse_workspace_ref(record.workspace_ref)
-        head = await self._repository.resolve_ref(f"refs/heads/{branch}") if branch else None
+        head = await self._backend.source_head(record.workspace_ref)
         if head is None:
             raise WorkspaceManagerError(f"作用域分支缺失，无法核对空集成：{record.scope_id}")
         changed = await self._coordinator.changed_paths(
@@ -1093,9 +1083,9 @@ class WorkspaceManager:
         """把一个保留写者解析为重放步：分支头存在且在册可解析。"""
         if not record.workspace_ref:
             raise WorkspaceManagerError(f"保留写者缺少工作区引用：{record.scope_id}")
-        _path, branch = self._parse_workspace_ref(record.workspace_ref)
-        head = await self._repository.resolve_ref(f"refs/heads/{branch}") if branch else None
+        head = await self._backend.source_head(record.workspace_ref)
         if head is None:
+            _, branch = self._backend.locate(record.workspace_ref)
             raise WorkspaceManagerError(
                 f"保留写者分支缺失，对不上账：{record.scope_id}（{branch}）"
             )
@@ -1132,42 +1122,26 @@ class WorkspaceManager:
         """作用域的工作区仍在盘则移除（分支保留）；没有工作区引用则跳过。"""
         if record.workspace_ref is None:
             return
-        path, _branch = self._parse_workspace_ref(record.workspace_ref)
-        if path.exists():
-            await self._coordinator.release_worktree(path)
+        await self._backend.release(record.workspace_ref)
 
     async def _create_workspace_guarded(
         self,
         *,
         workspace_scope_key: str,
         base: str,
-        materialize_from: str | None,
-        materialize_specs: tuple[str, ...],
+        from_root: bool,
         client_op_id: str,
         workspace_dir: Path | None = None,
     ) -> ScopeWorkspace:
         """建区失败即清理半成品工作区与本次创建的分支并放弃操作意图，异常原样上抛。"""
         try:
-            return await self._repository.create_scope_workspace(
+            return await self._backend.materialize(
                 workspace_scope_key,
-                base_commit=base,
-                materialize_from=materialize_from,
-                materialize_pathspecs=materialize_specs,
-                workspace_dir=workspace_dir,
+                base=base,
+                from_root=from_root,
+                directory=workspace_dir,
             )
         except Exception:
-            candidate = (
-                workspace_dir
-                if workspace_dir is not None
-                else self._repository.workspace_dir_for(workspace_scope_key)
-            )
-            if candidate.exists():
-                with suppress(Exception):
-                    await self._coordinator.release_worktree(candidate)
-            # worktree remove 不删分支：留下即让同键重试撞「分支已存在」。
-            # 只删本次这一条，旧代次分支是回退重放的事实源
-            with suppress(Exception):
-                await self._repository.delete_scope_branch(workspace_scope_key)
             await self._oplog.abandon(client_op_id)
             raise
 
@@ -1206,7 +1180,7 @@ class WorkspaceManager:
     def _target_for(self, record: ScopeRecord) -> WorkspaceTarget:
         """把记录行转为可提交的 git 工作区定位（根检出按记录引用落点）。"""
         if record.scope_kind is ScopeKind.ROOT:
-            path = Path(record.workspace_ref) if record.workspace_ref else self._repository.root_dir
+            path = Path(record.workspace_ref) if record.workspace_ref else self._backend.root_dir
             return WorkspaceTarget(path=path, separated_env=True)
         path, _branch = self._require_workspace(record)
         return WorkspaceTarget(path=path, separated_env=False)
@@ -1224,7 +1198,7 @@ class WorkspaceManager:
         """解析作用域的工作区路径与分支；缺失即报错。"""
         if record.workspace_ref is None:
             raise WorkspaceManagerError(f"作用域没有工作区引用：{record.scope_id}")
-        return self._parse_workspace_ref(record.workspace_ref)
+        return self._backend.locate(record.workspace_ref)
 
     async def _require_scope(self, scope_id: str) -> ScopeRecord:
         """取作用域记录行；不存在即报错。"""

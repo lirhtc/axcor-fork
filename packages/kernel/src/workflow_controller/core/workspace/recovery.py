@@ -33,10 +33,10 @@ __all__ = [
 ]
 
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from workflow_controller.core.checkpoints import CheckpointTrigger
+from workflow_controller.core.workspace.backend import GitWorkspaceBackend
 from workflow_controller.core.workspace.oplog import (
     OperationPhase,
     RecoveryAction,
@@ -57,6 +57,7 @@ from workflow_controller.core.workspace.scope_tree import (
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+    from pathlib import Path
 
     from workflow_controller.core.checkpoints import CheckpointStore, ScopeCheckpoint
     from workflow_controller.core.workspace.integration import IntegrationCoordinator
@@ -206,8 +207,7 @@ def _workspace_location(record: ScopeRecord) -> tuple[Path | None, str]:
     """解码行的工作区引用「路径|分支」；没有引用返回 (None, 空串)。"""
     if not record.workspace_ref:
         return None, ""
-    path, _, branch = record.workspace_ref.rpartition("|")
-    return Path(path), branch
+    return GitWorkspaceBackend.locate(record.workspace_ref)
 
 
 def _scope_branches(records: list[ScopeRecord]) -> dict[str, str]:
