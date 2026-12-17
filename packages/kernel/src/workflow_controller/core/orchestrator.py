@@ -382,6 +382,19 @@ class Orchestrator:
             raise InstanceAlreadyRunningError(
                 f"检测到 {self._default_project_dir} 下已有 controller 实例运行，拒绝启动"
             ) from None
+        try:
+            await self._start_services()
+        except BaseException:
+            # Hook Server 自行回滚后已释放实例锁，不能再对同一目录执行关停。
+            if self._instance_lock_fd is not None:
+                try:
+                    await asyncio.shield(self.shutdown())
+                except (Exception, asyncio.CancelledError):
+                    logger.exception("启动失败后关停异常")
+            raise
+
+    async def _start_services(self) -> None:
+        """取得目录锁后加载会话，再启动总线、插件和 Reviewer。"""
         # Load ghost sessions from events.db before anything else, so the UI
         # immediately shows historical sessions on restart.
         self.pool.load_sessions()

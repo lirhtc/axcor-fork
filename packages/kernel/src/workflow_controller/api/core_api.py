@@ -108,6 +108,16 @@ def create_core_api(
     )
 
 
+async def _rollback_boot(orch: Orchestrator, unregistered: RunCoordinator | None) -> None:
+    """尚未移交的协调者可能已启动驱动，须在宿主资源之前关停。"""
+    if unregistered is not None:
+        try:
+            await unregistered.shutdown()
+        except (Exception, asyncio.CancelledError):
+            log.exception("恢复失败后协调者关停异常，继续关停宿主")
+    await orch.shutdown()
+
+
 async def boot(
     config: AppConfig,
     config_path: Path,
@@ -148,10 +158,10 @@ async def boot(
     orch.plugin_registry.user_config_dir = cfg_dir / "plugins"
     try:
         await orch.start()
-    except HookServerStartupError as exc:
+    except (HookServerStartupError, InstanceAlreadyRunningError) as exc:
         raise BootError(str(exc)) from exc
-    except InstanceAlreadyRunningError as exc:
-        raise BootError(str(exc)) from exc
+
+    unregistered = None
     try:
         # 先恢复会话归属，再装配并恢复 Run。会话列表为空时，归属恢复不修改持久化记录。
         await orch.affiliation.recover_at_boot(orch.pool)
@@ -163,22 +173,28 @@ async def boot(
             driver_factories=orch.plugin_registry.run_driver_factories(),
             affiliation=orch.affiliation,
         )
+        unregistered = coordinator
         await coordinator.recover_at_boot()
         # run 平面关停接入 orchestrator 关停序（session 运行时与池停止之前）
         orch.register_shutdown_step(coordinator.shutdown)
+        unregistered = None
         api = create_core_api(orch, config_path, coordinator)
         # 把 ConfigAPI 注入 orchestrator，供插件按需取用（如删除重建 session 时
         # 同步 recent_dirs.json），注入方式与 cfg_dir、auth_rotator 相同。
         orch.config_api = api.config  # type: ignore[attr-defined]
         return orch, api
     except BaseException:
-        # 恢复/装配阶段失败时，start() 已启动的资源（bus、Hook Server、插件与
-        # 实例锁）必须回滚，否则同进程重试会命中 InstanceAlreadyRunningError。
-        # shield 保证取消场景下关停不被同一次取消中断。
+        # 即使调用方再次取消，也等关停结束才把原错误交给它，允许同目录重试。
+        cleanup = asyncio.create_task(_rollback_boot(orch, unregistered))
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
         try:
-            await asyncio.shield(orch.shutdown())
-        except asyncio.CancelledError:
-            log.warning("boot 恢复阶段失败后的关停被取消，资源可能未完全释放")
-        except Exception as cleanup_exc:
-            log.warning("boot 恢复阶段失败后的关停清理异常：%s", cleanup_exc)
+            cleanup.result()
+        except (Exception, asyncio.CancelledError):
+            log.exception("恢复失败后宿主关停异常")
         raise
