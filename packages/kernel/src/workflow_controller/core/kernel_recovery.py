@@ -52,6 +52,11 @@ def inspect_resources(conn: sqlite3.Connection, run_id: str) -> ResourceFacts:
     managed = "kernel_leases" in tables and bool(
         conn.execute("SELECT 1 FROM kernel_leases WHERE run_id=?", (run_id,)).fetchone()
     )
+    if (
+        "pending_run_cleanup" in tables
+        and conn.execute("SELECT 1 FROM pending_run_cleanup WHERE run_id=?", (run_id,)).fetchone()
+    ):
+        return ResourceFacts(managed=managed, blocked="pending deletion")
     pending = "kernel_effects" in tables and bool(
         conn.execute("SELECT 1 FROM kernel_effects WHERE run_id=?", (run_id,)).fetchone()
     )

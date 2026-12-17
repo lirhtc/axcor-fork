@@ -64,6 +64,7 @@ from workflow_controller.core.run_coordinator_helpers import (
 from workflow_controller.core.run_coordinator_helpers import (
     next_loop_state as next_loop_state,
 )
+from workflow_controller.core.run_facade import RunFacade
 from workflow_controller.core.run_host import KILL_GRACE_S as KILL_GRACE_S
 from workflow_controller.core.run_host import STOP_DRAIN_TIMEOUT_S as STOP_DRAIN_TIMEOUT_S
 from workflow_controller.core.run_host import RunHost
@@ -437,7 +438,11 @@ class _RecoveryService:
         # 含隐式 run：崩溃时账面停在 running 的隐式 run 若被默认过滤排除
         # 在循环外，ghost 成员重启后不再发状态事件，投影永不重算
         runs = await self._run_store.list_runs(include_implicit=True)
-        await self._runs.reconcile(runs, functools.partial(self._recover_run, disabled=disabled))
+        deleting = set(await self._run_store.pending_deletions())
+        await self._runs.reconcile(
+            [run for run in runs if run.run_id not in deleting],
+            functools.partial(self._recover_run, disabled=disabled),
+        )
 
     async def _reconcile_member(self, session_id: str) -> None:
         """名册成员对账：按持久化 profile 重建 reviewer 快照（进程重启后不缺位）。"""
@@ -568,6 +573,7 @@ class RunCoordinator:
             self._spawn,
             self._reconcile_recovered_run_state,
         )
+        self._run_facade = RunFacade(run_store)
         self._export_service: RunExportService | None = None
         self._export_service_guard = threading.Lock()
         self._runtimes: dict[str, RunRuntime] = {}
@@ -662,13 +668,13 @@ class RunCoordinator:
 
     async def get_run(self, run_id: str) -> RunRecord:
         """取 run 账面行。"""
-        return await self._run_store.get(run_id)
+        return await self._run_facade.get(run_id)
 
     async def list_runs(
         self, *, include_implicit: bool = False, status: str | None = None
     ) -> list[RunRecord]:
         """run 列表（默认过滤隐式）。"""
-        return await self._run_store.list_runs(
+        return await self._run_facade.list(
             include_implicit=include_implicit,
             status=status,
         )
@@ -737,10 +743,14 @@ class RunCoordinator:
 
     async def restart_run(self, run_id: str) -> RunRecord:
         """终态 run 重开续跑：workflow 恢复驱动，container 立即重估收尾。"""
-        reopened = await self._run_store.reopen(run_id)  # 非终态/implicit 在 store 拒绝
+        reopened = await self._run_facade.reopen(run_id)  # 非终态/implicit 在 store 拒绝
         self._stop_marked.discard(run_id)
-        self.groups.open_admission(run_id)
         self._run_kinds.pop(run_id, None)
+        if reopened.kind == RunKind.WORKFLOW and await self._run_store.requires_controller(run_id):
+            # 受管组保留认领要求。只有新控制者完成接管后才能创建驱动并继续。
+            self.groups.pause_admission(run_id)
+            return reopened
+        self.groups.open_admission(run_id)
         if reopened.kind == RunKind.WORKFLOW:
             driver = await self._restore_workflow_run(reopened)
             self._spawn(
@@ -805,6 +815,8 @@ class RunCoordinator:
         with contextlib.suppress(RunNotFoundError):
             run = await self._run_store.get(run_id)
         if run is not None:
+            self.groups.pause_admission(run_id)
+            await self._run_store.mark_deletion(run_id, pending=True)
             await self._halt_run_activities(run)
         if not self.resources_quiet(run_id):
             raise RuntimeError(f"run {run_id} 有尚未退出的资源，暂不能删除目录")
@@ -815,6 +827,9 @@ class RunCoordinator:
         for sid in session_ids or []:
             await self._broadcast_session_delete(sid)
         await asyncio.to_thread(shutil.rmtree, run_root, ignore_errors=True)
+        if not run_root.exists():
+            await self._run_store.mark_deletion(run_id, pending=False)
+            self.groups.open_admission(run_id)
         self._run_kinds.pop(run_id, None)
         self._stop_marked.discard(run_id)
         if session_ids is None:
@@ -1213,7 +1228,12 @@ class RunCoordinator:
             self._notify(run_id, SessionControlApplied(session_id=session_id, operation=operation))
 
     async def _discard_restored_terminal_sessions(self) -> None:
-        """按驱动工厂的内存保留策略清理已恢复的终态成员。"""
+        """先补完上次删除，再按驱动策略清理终态成员。"""
+        for pending_id in await self._run_facade.pending_deletions():
+            try:
+                await self.delete_run(pending_id)
+            except Exception:
+                logger.exception("run %s 删除尚未完成，跳过恢复并保留清理记录", pending_id)
         if not await self._run_store.has_runs_table():
             return
         for run in await self._run_store.list_runs():

@@ -170,7 +170,7 @@ class ControlLeases:
         try:
             with self.transaction(write=False) as conn:
                 if self._read(conn, run_id) is None:
-                    return True
+                    return self._legacy_group_exists(conn, run_id)
                 lease = self._current.get()
                 if lease is None or lease.run_id != run_id:
                     return False
@@ -202,10 +202,20 @@ class ControlLeases:
         cursor.row_factory = sqlite3.Row
         return cursor.execute("SELECT * FROM kernel_leases WHERE run_id=?", (run_id,)).fetchone()
 
+    def _legacy_group_exists(self, conn: sqlite3.Connection, run_id: str) -> bool:
+        """A deleted lease must never cause a stale task to regain legacy privileges."""
+        if self._current.get() is not None:
+            return False
+        return bool(
+            conn.execute("SELECT 1 FROM resource_groups WHERE run_id=?", (run_id,)).fetchone()
+        )
+
     def begin_effect(self, run_id: str, kind: str) -> Callable[[], None]:
         """Reserve an external call in the same write order as a competing claim."""
         with self.transaction() as conn:
             if self._read(conn, run_id) is None:
+                if not self._legacy_group_exists(conn, run_id):
+                    raise PermissionError("group unavailable")
                 return _noop
             lease = self._current.get()
             if lease is None or lease.run_id != run_id:

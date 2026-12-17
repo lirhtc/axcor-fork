@@ -55,6 +55,7 @@ from workflow_controller.core.checkpoints import (
     SCOPE_CHECKPOINTS_DDL,
 )
 from workflow_controller.core.resource_groups import ResourceGroup, ensure_resource_groups
+from workflow_controller.core.run_lifecycle_store import ensure_run_history, retire_group
 from workflow_controller.core.status_maps import (
     NON_TERMINAL_STATUSES,
     TERMINAL_STATUSES,
@@ -688,6 +689,37 @@ class RunStore:
         """该 run 最新历史快照行 id（从未追加过为 None）。"""
         return await asyncio.to_thread(self._latest_driver_snapshot_id_locked, run_id)
 
+    async def requires_controller(self, run_id: str) -> bool:
+        return await asyncio.to_thread(self._requires_controller_locked, run_id)
+
+    def _requires_controller_locked(self, run_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            return bool(
+                _table_columns(conn, "kernel_leases")
+                and conn.execute("SELECT 1 FROM kernel_leases WHERE run_id=?", (run_id,)).fetchone()
+            )
+
+    async def pending_deletions(self) -> list[str]:
+        return await asyncio.to_thread(self._pending_deletions_locked)
+
+    def _pending_deletions_locked(self) -> list[str]:
+        with self._lock, self._connect() as conn:
+            return [row[0] for row in conn.execute("SELECT run_id FROM pending_run_cleanup")]
+
+    async def mark_deletion(self, run_id: str, *, pending: bool) -> None:
+        await asyncio.to_thread(self._mark_deletion_locked, run_id, pending)
+
+    def _mark_deletion_locked(self, run_id: str, pending: bool) -> None:
+        with self._lock, self._connect() as conn:
+            if pending:
+                conn.execute(
+                    "INSERT OR IGNORE INTO pending_run_cleanup(run_id)"
+                    " SELECT run_id FROM runs WHERE run_id=?",
+                    (run_id,),
+                )
+            else:
+                conn.execute("DELETE FROM pending_run_cleanup WHERE run_id=?", (run_id,))
+
     async def delete_run(self, run_id: str) -> list[str] | None:
         """单库单事务级联删除，可重复调用；返回成员 session id 清单，run 不存在返回 None。"""
         return await asyncio.to_thread(self._delete_run_locked, run_id)
@@ -709,6 +741,7 @@ class RunStore:
         self._ensure_schema(conn)
         conn.execute(IDX_RUN_SESSIONS_NATIVE_DDL)
         ensure_resource_groups(conn)
+        ensure_run_history(conn)
         conn.execute(_SESSION_COPIES)
         conn.execute(_BIND_COPIES, (None, None))
         self._ensure_wal(conn)
@@ -984,22 +1017,29 @@ class RunStore:
     def _reopen_locked(self, run_id: str) -> RunRecord:
         """同步面：仅终态且非 implicit 可重开，回 running 并留 reopened_at 审计。"""
         with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
-            if row is None:
-                raise RunNotFoundError(run_id)
-            current = _to_record(row)
-            if current.kind == RunKind.IMPLICIT:
-                raise ValueError(
-                    f"run {run_id} 是 kind=implicit（状态=成员投影，不进 finish/reopen 终态机）"
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+                if row is None:
+                    raise RunNotFoundError(run_id)
+                current = _to_record(row)
+                if current.kind == RunKind.IMPLICIT:
+                    raise ValueError(
+                        f"run {run_id} 是 kind=implicit（状态=成员投影，不进 finish/reopen 终态机）"
+                    )
+                if current.status not in TERMINAL_STATUSES:
+                    raise ValueError(f"run {run_id} 非终态（{current.status}），无从 reopen")
+                retire_group(conn, run_id, reopen=True)
+                conn.execute(
+                    "UPDATE runs SET status = ?, finished_at = NULL, error = NULL,"
+                    " pause_reason = NULL, reopened_at = ? WHERE run_id = ?",
+                    (RunStatus.RUNNING, datetime.now(tz=UTC).isoformat(), run_id),
                 )
-            if current.status not in TERMINAL_STATUSES:
-                raise ValueError(f"run {run_id} 非终态（{current.status}），无从 reopen")
-            conn.execute(
-                "UPDATE runs SET status = ?, finished_at = NULL, error = NULL,"
-                " pause_reason = NULL, reopened_at = ? WHERE run_id = ?",
-                (RunStatus.RUNNING, datetime.now(tz=UTC).isoformat(), run_id),
-            )
-            row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+                row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
             return _to_record(row)
 
     def _attach_locked(
@@ -1287,18 +1327,22 @@ class RunStore:
                 return None
             conn.execute("BEGIN IMMEDIATE")
             try:
+                retire_group(conn, run_id, reopen=False)
                 # loop_results 先于 evaluations：前者持对后者的外键引用
                 for table in ("events", "loop_results", "evaluations"):
+                    if not _table_columns(conn, table):
+                        continue  # 只使用 RunStore 的老项目可能没有评测表
                     conn.execute(
                         f"DELETE FROM {table} WHERE session_id IN ({session_subquery})",
                         (run_id,),
                     )
-                conn.execute(
-                    "DELETE FROM handoff_relations"
-                    f" WHERE from_session_id IN ({session_subquery})"
-                    f" OR to_session_id IN ({session_subquery})",
-                    (run_id, run_id),
-                )
+                if _table_columns(conn, "handoff_relations"):
+                    conn.execute(
+                        "DELETE FROM handoff_relations"
+                        f" WHERE from_session_id IN ({session_subquery})"
+                        f" OR to_session_id IN ({session_subquery})",
+                        (run_id, run_id),
+                    )
                 session_ids = [
                     r["session_id"] for r in conn.execute(session_subquery, (run_id,)).fetchall()
                 ]

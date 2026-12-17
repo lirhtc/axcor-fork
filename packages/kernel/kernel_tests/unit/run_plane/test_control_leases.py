@@ -79,3 +79,26 @@ async def test_claim_race_has_one_winner(tmp_path):
     assert sum(isinstance(item, Lease) for item in results) == 1
     assert sum(isinstance(item, PermissionError) for item in results) == 1
     store.close()
+
+
+async def test_deleted_group_cannot_regain_legacy_admission(tmp_path):
+    """Deleting the row must not turn a stale task into an uncontrolled caller."""
+    from workflow_controller.store.event_store import EventStore
+
+    store = RunStore(tmp_path / "events.db")
+    EventStore(store.db_path)
+    run_id = (await store.create("p", "test")).run_id
+    other = (await store.create("p", "test")).run_id
+    service = ControlLeases(store.db_path, lambda actor, rid: actor == "C1")
+    token = service.claim(run_id, "C1", initial_ready=True)
+    with service.using(token):
+        assert not service.admission_open(other)
+        with pytest.raises(PermissionError):
+            service.begin_effect(other, "start")
+        await store.delete_run(run_id)
+        assert not service.admission_open(run_id)
+        with pytest.raises(PermissionError):
+            service.begin_effect(run_id, "process")
+    assert not service.admission_open(run_id)
+    assert service.admission_open(other)
+    store.close()
