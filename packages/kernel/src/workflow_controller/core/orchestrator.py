@@ -104,12 +104,9 @@ from workflow_controller.core.reviewer_service import ReviewerService
 from workflow_controller.core.runs import RunKind, RunNotFoundError, RunStore
 from workflow_controller.core.session_run_affiliation import SessionRunAffiliationService
 from workflow_controller.core.subagent_tracker import SubagentTracker
-from workflow_controller.driver.hooks import (
-    CodexHookConfigWriter,
-    DriverHooks,
-    SubagentProgressBridge,
-)
+from workflow_controller.driver.hooks import DriverHooks, SubagentProgressBridge
 from workflow_controller.driver.provider_resolver import ProviderResolver
+from workflow_controller.driver.runtime_hooks import RuntimeHooks, prepare_cli_hooks
 from workflow_controller.event.event_bus import EventBus, InterceptResult
 from workflow_controller.event.type_registry import EventTypeRegistry
 from workflow_controller.hooks.adapter import HookPayloadAdapter
@@ -191,6 +188,7 @@ class Orchestrator:
     ) -> None:
         self.config = config
         self._hook_server_port_override = hook_server_port_override
+        self.runtime_hooks = RuntimeHooks()
         _project_dir = (default_project_dir or Path(config.project_dir)).resolve()
         # 守护进程库锚点：一切 run/session 事件与账面（event_router 单库、
         # run_store 账面与 run 数据根）都锚这里，不随 config 漂移出两套真相；
@@ -689,20 +687,21 @@ class Orchestrator:
         session = self.pool.get(mig_session_id)
         from workflow_controller.driver.factory import resolve_runtime
 
-        runtime_hook_config_valid: Callable[[], bool] | None = None
+        def project() -> Path | None:
+            """Read the live project only when the configured server is available."""
+            active = self.pool.get(mig_session_id)
+            if not active or not self.config.hook_server.enabled or not self.hook_server_active:
+                return None
+            return Path(active.config.cwd or self.config.project_dir).resolve()
+
         runtime = (
             resolve_runtime(session.config.runtime or self.config.runtime) if session else None
         )
-        hook_active = self.config.hook_server.enabled and self.hook_server_active
-        if session is not None and runtime == "codex_cli" and hook_active:
-            project_dir = Path(session.config.cwd or self.config.project_dir).resolve()
-            CodexHookConfigWriter().prepare(project_dir)
-            runtime_hook_config_valid = partial(
-                self._codex_hooks_are_managed,
-                mig_session_id,
-            )
-        elif session is not None and runtime == "claude_cli" and hook_active:
-            runtime_hook_config_valid = partial(self._claude_hooks_are_managed, mig_session_id)
+        runtime_hook_config_valid = prepare_cli_hooks(
+            runtime,
+            project,
+            lambda: (self.config.hook_server.host, self.effective_hook_server_port),
+        )
         return DriverHooks(
             session_id=mig_session_id,
             hook_server_base_url=self.hook_server_base_url,
@@ -1312,6 +1311,7 @@ class Orchestrator:
         try:
             await loop.run()
         finally:
+            self.runtime_hooks.forget(session_id)
             await self._close_file_change_contexts(session_id)
             async with self._runtime_lock:
                 if self._loops.get(session_id) is loop:
@@ -1881,6 +1881,26 @@ class Orchestrator:
         block_key: str,
         background_tasks: object = None,
     ) -> dict[str, Any] | None:
+        """Use one awaited decision source for both SDK and CLI stops."""
+        return await self.runtime_hooks.invoke(
+            "stop",
+            mig_session_id,
+            block_key,
+            {"last_assistant_message": final_text, "background_tasks": background_tasks},
+            current_iteration=lambda: self._hook_iteration(mig_session_id),
+            legacy=lambda: self._legacy_stop(
+                mig_session_id, final_text, block_key=block_key, background_tasks=background_tasks
+            ),
+        )
+
+    async def _legacy_stop(
+        self,
+        mig_session_id: str,
+        final_text: str,
+        *,
+        block_key: str,
+        background_tasks: object = None,
+    ) -> dict[str, Any] | None:
         """Reviewer decision for a stop hook. Driver-agnostic.
 
         Emits a stop_requested control event via the event bus. Plugin
@@ -1964,24 +1984,10 @@ class Orchestrator:
             return True
         return False
 
-    def _codex_hooks_are_managed(self, session_id: str) -> bool:
-        """校验当前 session 工作区的 Codex hooks 配置。"""
+    def _hook_iteration(self, session_id: str) -> int:
+        """Return the live turn for the SDK or CLI caller."""
         session = self.pool.get(session_id)
-        if session is None or not self.hook_server_active:
-            return False
-        project_dir = Path(session.config.cwd or self.config.project_dir).resolve()
-        return CodexHookConfigWriter().is_managed(project_dir)
-
-    def _claude_hooks_are_managed(self, session_id: str) -> bool:
-        """Check that the Claude session can still reach its configured managed hooks."""
-        session = self.pool.get(session_id)
-        if session is None or not self.hook_server_active:
-            return False
-        project = Path(session.config.cwd or self.config.project_dir).resolve()
-        generator = HookConfigGenerator(
-            port=self.effective_hook_server_port, host=self.config.hook_server.host
-        )
-        return generator.has_managed_hooks(project)
+        return session.current_iteration if session else 0
 
     async def _run_plugin_session_complete(self, session_id: str) -> None:
         """Emit the ``session_complete`` event; plugins observe it on the bus."""
@@ -2276,6 +2282,21 @@ class Orchestrator:
             )
 
     async def _decide_pre_tool_use(
+        self,
+        mig_session_id: str,
+        data: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Dispatch a synchronous approval after the file-capture notification."""
+        return await self.runtime_hooks.invoke(
+            "pre_tool_use",
+            mig_session_id,
+            str(data.get("native_session_id") or mig_session_id),
+            data,
+            current_iteration=lambda: self._hook_iteration(mig_session_id),
+            legacy=lambda: self._legacy_pre_tool_use(mig_session_id, data),
+        )
+
+    async def _legacy_pre_tool_use(
         self,
         mig_session_id: str,
         data: dict[str, Any],
