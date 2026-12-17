@@ -1,0 +1,1188 @@
+{
+  "format": 1,
+  "revision": "0fc47e3313748138327dae941fcfe1442d4f9302",
+  "python": "3.12",
+  "exports": {
+    "workflow_controller.api.auth_api": [
+      "AuthAPI",
+      "AuthRotatorUnavailableError",
+      "ProviderInUseError"
+    ],
+    "workflow_controller.api.config_api": [
+      "ConfigAPI"
+    ],
+    "workflow_controller.api.core_api": [
+      "BootError",
+      "CoreAPI",
+      "boot",
+      "create_core_api"
+    ],
+    "workflow_controller.api.event_api": [
+      "EventAPI",
+      "EventInfo"
+    ],
+    "workflow_controller.api.pipeline_api": [
+      "PipelineAPI",
+      "PipelineSnapshot"
+    ],
+    "workflow_controller.api.run_api": [
+      "RunAPI",
+      "RunApiExportFailedError",
+      "RunApiExportRefusedError",
+      "RunApiInvalidStateError",
+      "RunApiNotFoundError",
+      "RunApiSessionNotFoundError"
+    ],
+    "workflow_controller.api.session_api": [
+      "ReviewerStartOverrides",
+      "SessionAPI",
+      "SessionInfo",
+      "WorkflowSessionOperationError"
+    ],
+    "workflow_controller.api.plugin_api": [
+      "PluginAPI"
+    ],
+    "workflow_controller.api.watchdog_api": [
+      "WatchdogAPI"
+    ],
+    "workflow_controller.api.usage_api": [
+      "UsageAPI",
+      "UsageSnapshot"
+    ],
+    "workflow_controller.core.runs": [
+      "RunKind",
+      "RunRecord",
+      "RunStatus"
+    ],
+    "workflow_controller.session.events": [
+      "Event",
+      "EventType",
+      "SessionOutcome"
+    ],
+    "workflow_controller.plugin.run_driver": [
+      "AdoptSession",
+      "AllSessionsTerminal",
+      "ArmTimer",
+      "ArtifactRead",
+      "AwaitSessions",
+      "CancelTimer",
+      "ControlKind",
+      "ControlNotification",
+      "DiscardSession",
+      "EmitEvent",
+      "FinishOutcome",
+      "FinishRun",
+      "KillProcesses",
+      "OpRequest",
+      "PROTOCOL_VERSION",
+      "PauseRun",
+      "PersistDriverState",
+      "ProcessExit",
+      "ProcessInfo",
+      "ProcessOutput",
+      "ReadArtifact",
+      "ReplaySessionOutcome",
+      "RestartPolicy",
+      "RestartSession",
+      "RunAction",
+      "RunCheckpointDriver",
+      "RunDriver",
+      "RunDriverFactory",
+      "RunDriverReloader",
+      "RunNotification",
+      "RunOccupiedError",
+      "RunSessionInfo",
+      "RunWorld",
+      "RunWorldOpDriver",
+      "SessionActivated",
+      "SessionControlApplied",
+      "SessionOutcomeNotification",
+      "SessionOutcomeReplayed",
+      "SessionSpec",
+      "SetRunLabel",
+      "StartProcess",
+      "StartSession",
+      "TimerFired"
+    ],
+    "workflow_controller.plugin.workspace": [
+      "AbandonScope",
+      "CommitScopeTerminal",
+      "IntegrateScope",
+      "IntegrationLineRetracted",
+      "PrepareScopeWorkspace",
+      "RebuildScriptDecl",
+      "RestoreCommitted",
+      "RetractIntegrationLine",
+      "RetractTarget",
+      "ScopeAbandoned",
+      "ScopeIntegrated",
+      "ScopeIntegrationRejected",
+      "ScopeTerminalCommitted",
+      "ScopeWorkspacePrepared",
+      "WorkspaceActionFailed",
+      "WorkspaceScopeKind",
+      "WorkspaceTreeConfig"
+    ],
+    "workflow_controller.event.event_bus": [
+      "EventBus",
+      "InterceptResult",
+      "Interceptor",
+      "Observer"
+    ],
+    "workflow_controller.driver.hooks": [
+      "DriverHooks",
+      "GateQuestionHandler",
+      "HookHandler",
+      "OverlaysGetter",
+      "SubagentHandler",
+      "SubagentProgressBridge",
+      "ToolNotificationHandler"
+    ],
+    "workflow_controller.driver.protocol": [
+      "Driver",
+      "SubscriptionBinding"
+    ],
+    "workflow_controller.driver.factory": [
+      "create_driver",
+      "resolve_runtime"
+    ]
+  },
+  "declarations": {
+    "workflow_controller.api.auth_api.AuthAPI": {
+      "<class>": "class API",
+      "__init__": "sync (self, orchestrator: Orchestrator) -> None",
+      "key_status": "sync (self) -> dict[str, Any]",
+      "keys_for_ui": "sync (self) -> dict[str, Any]",
+      "set_keys_validated": "async (self, keys: list[dict[str, str]]) -> dict[str, Any]",
+      "save_provider": "sync (self, save_token: str, custom_name: str='') -> dict[str, Any]",
+      "delete_provider": "async (self, provider_index: int) -> bool",
+      "activate_provider": "sync (self, index: Any) -> dict[str, Any]",
+      "test_active": "async (self) -> dict[str, Any]",
+      "test_provider": "async (self, provider_index: int) -> dict[str, Any]",
+      "validate_candidate": "async (self, key: str, model: str, base_url: str, runtime: str | None, model_catalog_path: str='', *, provider_type: str='api_key') -> dict[str, Any]",
+      "global_settings": "sync (self) -> dict[str, Any]",
+      "set_global_settings": "sync (self, settings: dict[str, Any]) -> dict[str, Any]"
+    },
+    "workflow_controller.api.auth_api.AuthRotatorUnavailableError": {
+      "<class>": "class API(Exception)"
+    },
+    "workflow_controller.api.auth_api.ProviderInUseError": {
+      "<class>": "class API(ValueError)"
+    },
+    "workflow_controller.api.config_api.ConfigAPI": {
+      "<class>": "class API",
+      "__init__": "sync (self, orchestrator: Orchestrator, config_path: Path) -> None",
+      "project_dir": "@property sync (self) -> str",
+      "claude_scan_user_homes": "@property sync (self) -> bool",
+      "RECENT_DIRS_MAX": "RECENT_DIRS_MAX = 10",
+      "get_section": "sync (self, name: str) -> dict[str, Any] | None",
+      "update_section": "sync (self, name: str, mapping: dict[str, Any]) -> None",
+      "get_recent_dirs": "sync (self) -> list[str]",
+      "add_recent_dir": "sync (self, path: str) -> tuple[list[str], str | None]",
+      "remove_recent_dir": "sync (self, path: str) -> list[str]",
+      "get_config_dict": "sync (self) -> dict[str, Any]",
+      "update_config": "sync (self, partial: dict[str, Any]) -> dict[str, Any]",
+      "load_from_dir": "sync (self, project_dir: str) -> dict[str, Any]",
+      "restart_reviewer": "async (self) -> None",
+      "save": "sync (self) -> None",
+      "get_project_config": "sync (self, project_dir: str | None=None) -> dict[str, Any]",
+      "update_project_config": "sync (self, project_dir: str | None=None, partial: dict[str, Any] | None=None) -> dict[str, Any]"
+    },
+    "workflow_controller.api.core_api.BootError": {
+      "<class>": "class API(RuntimeError)"
+    },
+    "workflow_controller.api.core_api.CoreAPI": {
+      "<class>": "@dataclass\nclass API",
+      "session": "session: SessionAPI",
+      "event": "event: EventAPI",
+      "config": "config: ConfigAPI",
+      "pipeline": "pipeline: PipelineAPI",
+      "run": "run: RunAPI",
+      "usage": "usage: UsageAPI",
+      "auth": "auth: AuthAPI",
+      "plugin": "plugin: PluginAPI",
+      "watchdog": "watchdog: WatchdogAPI",
+      "plugin_by_name": "plugin_by_name: Callable[[str], Plugin | None]",
+      "<field_order>": "session, event, config, pipeline, run, usage, auth, plugin, watchdog, plugin_by_name"
+    },
+    "workflow_controller.api.core_api.boot": {
+      "<function>": "async (config: AppConfig, config_path: Path, settings_dir: Path | None=None, *, hook_port: int | None=None) -> tuple[Orchestrator, CoreAPI]"
+    },
+    "workflow_controller.api.core_api.create_core_api": {
+      "<function>": "sync (orchestrator: Orchestrator, config_path: Path, run_coordinator: RunCoordinator) -> CoreAPI"
+    },
+    "workflow_controller.api.event_api.EventAPI": {
+      "<class>": "class API",
+      "__init__": "sync (self, event_router: EventStoreRouter) -> None",
+      "get_since": "sync (self, last_ts: str, session_id: str='') -> tuple[str, list[EventInfo]]",
+      "get_recent": "sync (self, limit: int=50) -> list[EventInfo]",
+      "snapshot_cursor": "sync (self) -> str",
+      "snapshot_run_event_cursor": "sync (self) -> str",
+      "get_run_events_since_cursor": "sync (self, cursor: str) -> tuple[str, list[dict[str, Any]]]",
+      "get_recent_at_cursor": "sync (self, cursor: str, limit: int=50) -> list[EventInfo]",
+      "get_since_cursor": "sync (self, cursor: str, session_id: str='', limit: int | None=None) -> tuple[str, list[EventInfo]]",
+      "get_handoff_chain": "async (self, session_id: str) -> dict[str, Any]"
+    },
+    "workflow_controller.api.event_api.EventInfo": {
+      "<class>": "@dataclass\nclass API",
+      "rowid": "rowid: int",
+      "session_id": "session_id: str",
+      "event_type": "event_type: str",
+      "iteration": "iteration: int",
+      "timestamp": "timestamp: str",
+      "data": "data: dict[str, Any] = field(default_factory=dict)",
+      "run_id": "run_id: str | None = None",
+      "context": "context: str | None = None",
+      "from_event": "@classmethod sync (cls, rowid: int, event: object) -> EventInfo",
+      "<field_order>": "rowid, session_id, event_type, iteration, timestamp, data, run_id, context"
+    },
+    "workflow_controller.api.pipeline_api.PipelineAPI": {
+      "<class>": "class API",
+      "__init__": "sync (self, orchestrator: Orchestrator) -> None",
+      "snapshot": "sync (self, session_id: str | None=None) -> PipelineSnapshot",
+      "all_snapshots": "sync (self) -> dict[str, PipelineSnapshot]"
+    },
+    "workflow_controller.api.pipeline_api.PipelineSnapshot": {
+      "<class>": "@dataclass\nclass API",
+      "stages": "stages: list[dict[str, Any]] = field(default_factory=list)",
+      "active_stage": "active_stage: str | None = None",
+      "total_progress": "total_progress: float = 0.0",
+      "detail": "detail: str = ''",
+      "<field_order>": "stages, active_stage, total_progress, detail"
+    },
+    "workflow_controller.api.run_api.RunAPI": {
+      "<class>": "class API",
+      "__init__": "sync (self, coordinator: RunCoordinator, events_cursor: RunEventsCursor | None=None) -> None",
+      "export_refusal_reason": "@staticmethod sync (run: RunRecord) -> str | None",
+      "start": "async (self, program_ref: str, program_path: Path | str, *, params: dict[str, str] | None=None, labels: dict[str, str] | None=None, fmt: str | None=None, work_dir: str | None=None, max_parallel: int | None=None) -> RunRecord",
+      "create": "async (self, label: str, *, work_dir: str | None=None, max_parallel: int | None=None) -> RunRecord",
+      "get_run": "async (self, run_id: str) -> RunRecord",
+      "list_runs": "async (self, *, include_implicit: bool=False, status: str | None=None) -> list[dict[str, Any]]",
+      "sessions": "async (self, run_id: str) -> list[str]",
+      "session_infos": "async (self, run_id: str) -> list[dict[str, Any]]",
+      "state": "async (self, run_id: str) -> dict[str, Any]",
+      "driver_snapshot": "async (self, run_id: str) -> dict[str, Any] | None",
+      "pause": "async (self, run_id: str) -> RunRecord",
+      "resume": "async (self, run_id: str, payload: dict[str, Any] | None=None) -> RunRecord",
+      "stop": "async (self, run_id: str) -> RunRecord",
+      "restart": "async (self, run_id: str) -> RunRecord",
+      "steer": "async (self, run_id: str, message: str) -> None",
+      "delete": "async (self, run_id: str) -> None",
+      "export_run": "async (self, run_id: str, *, archive: bool=False, progress_cb: Callable[[int, int], None] | None=None, archive_name: str | None=None) -> dict[str, Any]",
+      "pause_session": "async (self, run_id: str, session_id: str) -> None",
+      "resume_session": "async (self, run_id: str, session_id: str) -> None",
+      "stop_session": "async (self, run_id: str, session_id: str) -> None",
+      "inject_session": "async (self, run_id: str, session_id: str, prompt: str) -> None",
+      "send_session": "async (self, run_id: str, session_id: str, prompt: str, *, allow_resume: bool=True) -> bool",
+      "request_driver_op": "async (self, run_id: str, op: str, args: dict[str, Any] | None=None) -> dict[str, Any]",
+      "list_run_scopes": "async (self, run_id: str) -> list[dict[str, Any]]",
+      "list_run_checkpoints": "async (self, run_id: str, *, scope_id: str | None=None) -> list[dict[str, Any]]",
+      "get_run_operation": "async (self, run_id: str, operation_id: str) -> dict[str, Any]",
+      "request_run_rollback": "async (self, run_id: str, *, node_id: str, client_op_id: str, expected_epoch: int, scope_id: str | None=None, checkpoint_id: str | None=None, expected_root_epoch: int | None=None, reason: str='') -> dict[str, Any]",
+      "request_run_rollback_nodes": "async (self, run_id: str, *, targets: list[dict[str, Any]], client_op_id: str, expected_root_epoch: int | None=None, reason: str='') -> dict[str, Any]",
+      "reload_run_definition": "async (self, run_id: str, program_path: str | Path | None=None) -> dict[str, Any]",
+      "fetch_events": "async (self, run_id: str, cursor: str | None=None, limit: int | None=None) -> tuple[list[dict[str, Any]], str, int]"
+    },
+    "workflow_controller.api.run_api.RunApiExportFailedError": {
+      "<class>": "class API(RuntimeError)"
+    },
+    "workflow_controller.api.run_api.RunApiExportRefusedError": {
+      "<class>": "class API(ValueError)"
+    },
+    "workflow_controller.api.run_api.RunApiInvalidStateError": {
+      "<class>": "class API(RuntimeError)"
+    },
+    "workflow_controller.api.run_api.RunApiNotFoundError": {
+      "<class>": "class API(LookupError)"
+    },
+    "workflow_controller.api.run_api.RunApiSessionNotFoundError": {
+      "<class>": "class API(LookupError)"
+    },
+    "workflow_controller.api.session_api.ReviewerStartOverrides": {
+      "<class>": "@dataclass\nclass API",
+      "model": "model: str | None = None",
+      "task_goal": "task_goal: str | None = None",
+      "provider_index": "provider_index: int | None = None",
+      "enabled": "enabled: bool | None = None",
+      "thinking_mode": "thinking_mode: str | None = None",
+      "thinking_budget_tokens": "thinking_budget_tokens: int | None = None",
+      "max_tokens": "max_tokens: int | None = None",
+      "<field_order>": "model, task_goal, provider_index, enabled, thinking_mode, thinking_budget_tokens, max_tokens"
+    },
+    "workflow_controller.api.session_api.SessionAPI": {
+      "<class>": "class API",
+      "__init__": "sync (self, orchestrator: Orchestrator, config_path: Path | None=None) -> None",
+      "list_opencode_sessions": "@staticmethod sync (directory: str='') -> list[dict[str, Any]]",
+      "list_sessions": "sync (self) -> list[SessionInfo]",
+      "running_loop_sessions": "sync (self) -> list[dict[str, str]]",
+      "get_session": "sync (self, session_id: str) -> SessionInfo | None",
+      "effective_runtime": "sync (self, session_id: str) -> str",
+      "transcript_context": "sync (self, session_id: str) -> dict[str, Any] | None",
+      "locate_transcript_source": "sync (self, session_id: str) -> dict[str, Any]",
+      "providers_snapshot": "sync (self) -> dict[str, Any]",
+      "test_model": "async (self, model: str) -> dict[str, Any]",
+      "health_snapshot": "sync (self) -> dict[str, Any]",
+      "start": "async (self, project_dir: str, prompt: str | None=None, runtime: str | None=None, model: str | None=None, cli_wrapper: str | None=None, system_prompt: str | None=None, evaluator: str | None=None, max_iterations: int | None=None, provider_index: int | None=None, reviewer: ReviewerStartOverrides | None=None) -> dict[str, object]",
+      "stop": "async (self, session_id: str) -> None",
+      "stop_all": "async (self) -> None",
+      "pause": "async (self, session_id: str) -> None",
+      "play": "async (self, session_id: str) -> None",
+      "resume": "async (self, session_id: str) -> None",
+      "set_session_reviewer_mode": "async (self, session_id: str, mode: str) -> None",
+      "set_session_reviewer_task_goal": "async (self, session_id: str, task_goal: str) -> str",
+      "restart": "async (self, session_id: str) -> None",
+      "emit_outcome_for_reason": "async (self, session_id: str, reason: str | None) -> None",
+      "cancel_handoff_session": "async (self, session_id: str) -> dict[str, Any]",
+      "delete": "async (self, session_id: str, *, clean_reconstruct: str | None=None) -> dict[str, Any]",
+      "import_opencode_session": "async (self, opencode_session_id: str) -> str",
+      "claude_scan_user_homes": "sync (self) -> bool",
+      "list_claude_sessions": "sync (self, directory: str='') -> list[dict[str, Any]]",
+      "import_claude_session": "async (self, claude_session_id: str, directory: str='') -> str",
+      "inject_prompt": "async (self, session_id: str, text: str) -> None",
+      "send_message": "async (self, session_id: str, text: str) -> bool",
+      "register_subagent_hint": "async (self, session_id: str, subagent_type: str, hint: str) -> None",
+      "clear_subagent_hint": "async (self, session_id: str, subagent_type: str | None=None, hint_index: int | None=None) -> dict[str, Any]",
+      "get_subagent_hints": "sync (self, session_id: str) -> dict[str, list[str]]",
+      "list_subagent_types": "sync (self, session_id: str) -> list[str]",
+      "register_project_hint": "sync (self, project_dir: str, subagent_type: str, hint: str) -> None",
+      "clear_project_hint": "sync (self, project_dir: str, subagent_type: str | None=None, hint_index: int | None=None) -> int",
+      "get_project_hints": "sync (self, project_dir: str) -> dict[str, list[str]]",
+      "list_project_agent_types": "sync (self, project_dir: str) -> list[str]",
+      "register_session_instruction": "async (self, session_id: str, instruction: str) -> None",
+      "clear_session_instruction": "async (self, session_id: str, instruction_index: int | None=None) -> dict[str, Any]",
+      "get_session_instructions": "sync (self, session_id: str) -> list[str]",
+      "register_project_instruction": "sync (self, project_dir: str, instruction: str) -> None",
+      "clear_project_instruction": "sync (self, project_dir: str, instruction_index: int | None=None) -> int",
+      "get_project_instructions": "sync (self, project_dir: str) -> list[str]",
+      "set_reviewer_mode": "sync (self, mode: str) -> None"
+    },
+    "workflow_controller.api.session_api.SessionInfo": {
+      "<class>": "@dataclass\nclass API",
+      "id": "id: str",
+      "name": "name: str",
+      "role": "role: str",
+      "state": "state: str",
+      "loop_status": "loop_status: str",
+      "stop_reason": "stop_reason: str | None",
+      "loop_hold": "loop_hold: str | None",
+      "current_iteration": "current_iteration: int",
+      "max_iterations": "max_iterations: int",
+      "progress": "progress: float",
+      "elapsed_seconds": "elapsed_seconds: float",
+      "created_at_iso": "created_at_iso: str",
+      "error": "error: str | None",
+      "last_activity": "last_activity: list[dict[str, Any]] = field(default_factory=list)",
+      "birth_handoff_doc": "birth_handoff_doc: str | None = None",
+      "result": "result: str | None = None",
+      "predecessor": "predecessor: dict[str, str] | None = None",
+      "successors": "successors: list[dict[str, str]] = field(default_factory=list)",
+      "native_session_id": "native_session_id: str | None = None",
+      "model": "model: str = ''",
+      "project_dir": "project_dir: str = ''",
+      "run_id": "run_id: str | None = None",
+      "plugin_metadata": "plugin_metadata: dict[str, Any] = field(default_factory=dict)",
+      "reviewer_mode": "reviewer_mode: str = 'auto'",
+      "waiting_for_auto_reply_fallback": "waiting_for_auto_reply_fallback: bool = False",
+      "reviewer_enabled": "reviewer_enabled: bool | None = None",
+      "reviewer_task_goal": "reviewer_task_goal: str | None = None",
+      "provider_index": "provider_index: int | None = None",
+      "reviewer_provider_index": "reviewer_provider_index: int | None = None",
+      "context_threshold_pct": "context_threshold_pct: float | None = None",
+      "subagent_context_threshold_pct": "subagent_context_threshold_pct: float | None = None",
+      "context_window": "context_window: int | None = None",
+      "from_session": "@classmethod sync (cls, session: object, events: list[Any] | None=None, *, default_reviewer_mode: str='auto') -> SessionInfo",
+      "<field_order>": "id, name, role, state, loop_status, stop_reason, loop_hold, current_iteration, max_iterations, progress, elapsed_seconds, created_at_iso, error, last_activity, birth_handoff_doc, result, predecessor, successors, native_session_id, model, project_dir, run_id, plugin_metadata, reviewer_mode, waiting_for_auto_reply_fallback, reviewer_enabled, reviewer_task_goal, provider_index, reviewer_provider_index, context_threshold_pct, subagent_context_threshold_pct, context_window"
+    },
+    "workflow_controller.api.session_api.WorkflowSessionOperationError": {
+      "<class>": "class API(ValueError)",
+      "__init__": "sync (self, session_id: str, run_id: str) -> None"
+    },
+    "workflow_controller.api.plugin_api.PluginAPI": {
+      "<class>": "class API",
+      "__init__": "sync (self, orchestrator: Orchestrator) -> None",
+      "builtin_breather_instructions": "sync (self, kind: str) -> tuple[str, str] | None",
+      "list_plugins": "sync (self) -> list[dict[str, Any]]",
+      "toggle": "sync (self, name: str) -> dict[str, Any] | None",
+      "get_handoff_states": "sync (self) -> dict[str, dict[str, Any]]",
+      "get_web_router": "sync (self, name: str) -> Any",
+      "install": "sync (self, source_dir: str) -> dict[str, Any]",
+      "read_config": "sync (self, name: str) -> dict[str, Any] | None",
+      "write_config": "sync (self, name: str, fields: dict[str, Any], enabled: bool | None) -> dict[str, Any] | None"
+    },
+    "workflow_controller.api.watchdog_api.WatchdogAPI": {
+      "<class>": "class API",
+      "__init__": "sync (self, event_router: EventStoreRouter) -> None",
+      "list_alerts": "sync (self, session_id: str) -> list[dict[str, Any]]"
+    },
+    "workflow_controller.api.usage_api.UsageAPI": {
+      "<class>": "class API",
+      "__init__": "sync (self, event_router: EventStoreRouter) -> None",
+      "snapshot": "sync (self, *, force: bool=False) -> UsageSnapshot"
+    },
+    "workflow_controller.api.usage_api.UsageSnapshot": {
+      "<class>": "@dataclass\nclass API",
+      "turns": "turns: int = 0",
+      "tokens_in": "tokens_in: int = 0",
+      "tokens_out": "tokens_out: int = 0",
+      "cache_read": "cache_read: int = 0",
+      "cache_created": "cache_created: int = 0",
+      "cache_write": "cache_write: int = 0",
+      "cost": "cost: float = 0.0",
+      "<field_order>": "turns, tokens_in, tokens_out, cache_read, cache_created, cache_write, cost"
+    },
+    "workflow_controller.core.runs.RunKind": {
+      "<class>": "class API(StrEnum)",
+      "WORKFLOW": "WORKFLOW = 'workflow'",
+      "CONTAINER": "CONTAINER = 'container'",
+      "IMPLICIT": "IMPLICIT = 'implicit'"
+    },
+    "workflow_controller.core.runs.RunRecord": {
+      "<class>": "@dataclass\nclass API",
+      "run_id": "run_id: str",
+      "program_ref": "program_ref: str",
+      "format": "format: str",
+      "status": "status: str = 'running'",
+      "kind": "kind: str = 'workflow'",
+      "work_dir": "work_dir: str | None = None",
+      "labels": "labels: dict[str, str] = field(default_factory=dict)",
+      "params": "params: dict[str, str] = field(default_factory=dict)",
+      "max_parallel": "max_parallel: int | None = None",
+      "pause_reason": "pause_reason: str | None = None",
+      "created_at": "created_at: datetime = field(default_factory=lambda: datetime.now(tz=UTC))",
+      "finished_at": "finished_at: datetime | None = None",
+      "reopened_at": "reopened_at: datetime | None = None",
+      "error": "error: str | None = None",
+      "member_count": "member_count: int = 0",
+      "running_count": "running_count: int = 0",
+      "<field_order>": "run_id, program_ref, format, status, kind, work_dir, labels, params, max_parallel, pause_reason, created_at, finished_at, reopened_at, error, member_count, running_count"
+    },
+    "workflow_controller.core.runs.RunStatus": {
+      "<class>": "class API(StrEnum)",
+      "PENDING": "PENDING = 'pending'",
+      "RUNNING": "RUNNING = 'running'",
+      "PAUSED": "PAUSED = 'paused'",
+      "COMPLETED": "COMPLETED = 'completed'",
+      "FAILED": "FAILED = 'failed'",
+      "STOPPED": "STOPPED = 'stopped'"
+    },
+    "workflow_controller.session.events.Event": {
+      "<class>": "@dataclass\nclass API",
+      "id": "id: str",
+      "session_id": "session_id: str",
+      "iteration": "iteration: int",
+      "timestamp": "timestamp: datetime",
+      "event_type": "event_type: EventType | str",
+      "data": "data: dict[str, Any] = field(default_factory=dict)",
+      "run_id": "run_id: str | None = None",
+      "context": "context: str | None = None",
+      "create": "@staticmethod sync (session_id: str, iteration: int, event_type: EventType | str, data: dict[str, Any] | None=None) -> Event",
+      "from_dict": "@staticmethod sync (d: dict[str, Any]) -> Event",
+      "to_dict": "sync (self) -> dict[str, Any]",
+      "<field_order>": "id, session_id, iteration, timestamp, event_type, data, run_id, context"
+    },
+    "workflow_controller.session.events.EventType": {
+      "<class>": "class API(Enum)",
+      "TOOL_USE": "TOOL_USE = 'tool_use'",
+      "TOOL_RESULT": "TOOL_RESULT = 'tool_result'",
+      "TOOL_CALL": "TOOL_CALL = 'tool_call'",
+      "TOOL_WILL_EXECUTE": "TOOL_WILL_EXECUTE = 'tool_will_execute'",
+      "TOOL_EXECUTION_FINISHED": "TOOL_EXECUTION_FINISHED = 'tool_execution_finished'",
+      "TOOL_EXECUTION_ABORTED": "TOOL_EXECUTION_ABORTED = 'tool_execution_aborted'",
+      "ASSISTANT_MESSAGE": "ASSISTANT_MESSAGE = 'assistant_message'",
+      "NOTIFICATION": "NOTIFICATION = 'notification'",
+      "ITERATION_START": "ITERATION_START = 'iteration_start'",
+      "ITERATION_END": "ITERATION_END = 'iteration_end'",
+      "USER_MESSAGE": "USER_MESSAGE = 'user_message'",
+      "STEP_FINISH": "STEP_FINISH = 'step_finish'",
+      "CONTEXT_USAGE": "CONTEXT_USAGE = 'context_usage'",
+      "ERROR": "ERROR = 'error'",
+      "RATE_LIMIT": "RATE_LIMIT = 'rate_limit_event'",
+      "SUBAGENT_START": "SUBAGENT_START = 'subagent_start'",
+      "SUBAGENT_PROGRESS": "SUBAGENT_PROGRESS = 'subagent_progress'",
+      "SUBAGENT_CONTEXT": "SUBAGENT_CONTEXT = 'subagent_context'",
+      "MAIN_CONTEXT": "MAIN_CONTEXT = 'main_context'",
+      "SUBAGENT_STOP": "SUBAGENT_STOP = 'subagent_stop'",
+      "PROMPT_OVERLAY_REGISTERED": "PROMPT_OVERLAY_REGISTERED = 'prompt_overlay_registered'",
+      "PROMPT_OVERLAY_CLEARED": "PROMPT_OVERLAY_CLEARED = 'prompt_overlay_cleared'",
+      "LOG_AUTO": "LOG_AUTO = 'log_auto'",
+      "LOG_QUERY": "LOG_QUERY = 'log_query'",
+      "LOG_EVAL": "LOG_EVAL = 'log_eval'",
+      "LOG_LOOP": "LOG_LOOP = 'log_loop'",
+      "LOG_MANUAL": "LOG_MANUAL = 'log_manual'",
+      "SESSION_STATE_CHANGED": "SESSION_STATE_CHANGED = 'session_state_changed'",
+      "SESSION_OUTCOME": "SESSION_OUTCOME = 'session_outcome'",
+      "SESSION_ACTIVATED": "SESSION_ACTIVATED = 'session_activated'"
+    },
+    "workflow_controller.session.events.SessionOutcome": {
+      "<class>": "@dataclass(frozen=True)\nclass API",
+      "session_id": "session_id: str",
+      "kind": "kind: str",
+      "stop_reason": "stop_reason: str | None",
+      "last_error": "last_error: str | None",
+      "result_digest": "result_digest: str | None",
+      "iteration": "iteration: int",
+      "context": "context: str | None",
+      "to_payload": "sync (self) -> dict[str, Any]",
+      "<field_order>": "session_id, kind, stop_reason, last_error, result_digest, iteration, context"
+    },
+    "workflow_controller.plugin.run_driver.AdoptSession": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunAction)",
+      "session_id": "session_id: str",
+      "role": "role: str",
+      "context": "context: str | None = None",
+      "<field_order>": "session_id, role, context"
+    },
+    "workflow_controller.plugin.run_driver.AllSessionsTerminal": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunNotification)",
+      "<field_order>": ""
+    },
+    "workflow_controller.plugin.run_driver.ArmTimer": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunAction)",
+      "timer_id": "timer_id: str",
+      "delay_s": "delay_s: float",
+      "<field_order>": "timer_id, delay_s"
+    },
+    "workflow_controller.plugin.run_driver.ArtifactRead": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunNotification)",
+      "context": "context: str | None = None",
+      "path": "path: str = ''",
+      "field": "field: str | None = None",
+      "exists": "exists: bool = False",
+      "value": "value: str | None = None",
+      "error": "error: str | None = None",
+      "<field_order>": "context, path, field, exists, value, error"
+    },
+    "workflow_controller.plugin.run_driver.AwaitSessions": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunAction)",
+      "ids": "ids: tuple[str, ...] = ()",
+      "timeout_s": "timeout_s: float | None = None",
+      "<field_order>": "ids, timeout_s"
+    },
+    "workflow_controller.plugin.run_driver.CancelTimer": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunAction)",
+      "timer_id": "timer_id: str",
+      "<field_order>": "timer_id"
+    },
+    "workflow_controller.plugin.run_driver.ControlKind": {
+      "<class>": "class API(StrEnum)",
+      "PAUSED": "PAUSED = 'paused'",
+      "RESUMED": "RESUMED = 'resumed'",
+      "STOPPED": "STOPPED = 'stopped'",
+      "STEERED": "STEERED = 'steered'"
+    },
+    "workflow_controller.plugin.run_driver.ControlNotification": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunNotification)",
+      "kind": "kind: ControlKind",
+      "payload": "payload: Mapping[str, Any] | None = None",
+      "affected": "affected: tuple[str, ...] = ()",
+      "is_terminal": "sync (self) -> bool",
+      "<field_order>": "kind, payload, affected"
+    },
+    "workflow_controller.plugin.run_driver.DiscardSession": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunAction)",
+      "session_id": "session_id: str",
+      "<field_order>": "session_id"
+    },
+    "workflow_controller.plugin.run_driver.EmitEvent": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunAction)",
+      "event_type": "event_type: str",
+      "data": "data: Mapping[str, Any] | None = None",
+      "context": "context: str | None = None",
+      "<field_order>": "event_type, data, context"
+    },
+    "workflow_controller.plugin.run_driver.FinishOutcome": {
+      "<class>": "class API(StrEnum)",
+      "COMPLETED": "COMPLETED = 'completed'",
+      "FAILED": "FAILED = 'failed'",
+      "STOPPED": "STOPPED = 'stopped'"
+    },
+    "workflow_controller.plugin.run_driver.FinishRun": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunAction)",
+      "outcome": "outcome: FinishOutcome",
+      "summary": "summary: str | None = None",
+      "<field_order>": "outcome, summary"
+    },
+    "workflow_controller.plugin.run_driver.KillProcesses": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunAction)",
+      "context": "context: str | None = None",
+      "<field_order>": "context"
+    },
+    "workflow_controller.plugin.run_driver.OpRequest": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunNotification)",
+      "op": "op: str",
+      "args": "args: Mapping[str, Any] = field(default_factory=dict)",
+      "reply": "reply: Any = None",
+      "<field_order>": "op, args, reply"
+    },
+    "workflow_controller.plugin.run_driver.PROTOCOL_VERSION": {
+      "<value>": "PROTOCOL_VERSION = 1"
+    },
+    "workflow_controller.plugin.run_driver.PauseRun": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunAction)",
+      "reason": "reason: str",
+      "<field_order>": "reason"
+    },
+    "workflow_controller.plugin.run_driver.PersistDriverState": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunAction)",
+      "blob": "blob: Mapping[str, Any]",
+      "<field_order>": "blob"
+    },
+    "workflow_controller.plugin.run_driver.ProcessExit": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunNotification)",
+      "proc_id": "proc_id: str",
+      "context": "context: str | None = None",
+      "returncode": "returncode: int = 0",
+      "exit_mark": "exit_mark: str | None = None",
+      "<field_order>": "proc_id, context, returncode, exit_mark"
+    },
+    "workflow_controller.plugin.run_driver.ProcessInfo": {
+      "<class>": "@dataclass(frozen=True)\nclass API",
+      "proc_id": "proc_id: str",
+      "context": "context: str | None = None",
+      "returncode": "returncode: int | None = None",
+      "<field_order>": "proc_id, context, returncode"
+    },
+    "workflow_controller.plugin.run_driver.ProcessOutput": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunNotification)",
+      "proc_id": "proc_id: str",
+      "context": "context: str | None = None",
+      "line": "line: str = ''",
+      "<field_order>": "proc_id, context, line"
+    },
+    "workflow_controller.plugin.run_driver.ReadArtifact": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunAction)",
+      "path": "path: str",
+      "field": "field: str | None = None",
+      "context": "context: str | None = None",
+      "<field_order>": "path, field, context"
+    },
+    "workflow_controller.plugin.run_driver.ReplaySessionOutcome": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunAction)",
+      "session_id": "session_id: str",
+      "<field_order>": "session_id"
+    },
+    "workflow_controller.plugin.run_driver.RestartPolicy": {
+      "<class>": "class API(StrEnum)",
+      "RESUME_IF_PAUSED": "RESUME_IF_PAUSED = 'resume_if_paused'",
+      "FRESH": "FRESH = 'fresh'",
+      "CONTINUE": "CONTINUE = 'continue'"
+    },
+    "workflow_controller.plugin.run_driver.RestartSession": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunAction)",
+      "session_id": "session_id: str",
+      "policy": "policy: RestartPolicy = RestartPolicy.RESUME_IF_PAUSED",
+      "spec_override": "spec_override: SessionSpec | None = None",
+      "context_override": "context_override: str | None = None",
+      "<field_order>": "session_id, policy, spec_override, context_override"
+    },
+    "workflow_controller.plugin.run_driver.RunAction": {
+      "<class>": "@dataclass(frozen=True)\nclass API",
+      "<field_order>": ""
+    },
+    "workflow_controller.plugin.run_driver.RunCheckpointDriver": {
+      "<class>": "class API(Protocol)",
+      "bind_checkpoint": "sync (self, emit: Callable[[PersistDriverState], None]) -> None"
+    },
+    "workflow_controller.plugin.run_driver.RunDriver": {
+      "<class>": "class API(Protocol)",
+      "decide": "sync (self, world: RunWorld, notifications: Sequence[RunNotification]) -> list[RunAction]",
+      "on_control": "sync (self, control: ControlNotification) -> list[RunAction] | None",
+      "projection": "sync (self) -> dict[str, Any]",
+      "snapshot": "sync (self) -> dict[str, Any]",
+      "handle_op": "sync (self, op: str, args: Mapping[str, Any]) -> dict[str, Any]"
+    },
+    "workflow_controller.plugin.run_driver.RunDriverFactory": {
+      "<class>": "class API(Protocol)",
+      "format": "@property sync (self) -> str",
+      "create": "sync (self, run: RunRecord, program_path: Path, params: Mapping[str, str]) -> RunDriver",
+      "restore": "sync (self, run: RunRecord, snapshot: Mapping[str, Any], sessions: Sequence[RunSessionInfo]) -> RunDriver"
+    },
+    "workflow_controller.plugin.run_driver.RunDriverReloader": {
+      "<class>": "class API(Protocol)",
+      "reload_definition": "sync (self, run: RunRecord, driver: RunDriver, source: Path) -> dict[str, Any]"
+    },
+    "workflow_controller.plugin.run_driver.RunNotification": {
+      "<class>": "@dataclass(frozen=True)\nclass API",
+      "<field_order>": ""
+    },
+    "workflow_controller.plugin.run_driver.RunOccupiedError": {
+      "<class>": "class API(ValueError)"
+    },
+    "workflow_controller.plugin.run_driver.RunSessionInfo": {
+      "<class>": "@dataclass(frozen=True)\nclass API",
+      "session_id": "session_id: str",
+      "role": "role: str = 'executor'",
+      "context": "context: str | None = None",
+      "state": "state: str = ''",
+      "stop_reason": "stop_reason: str | None = None",
+      "in_flight": "in_flight: bool = False",
+      "<field_order>": "session_id, role, context, state, stop_reason, in_flight"
+    },
+    "workflow_controller.plugin.run_driver.RunWorld": {
+      "<class>": "@dataclass(frozen=True)\nclass API",
+      "run": "run: RunRecord",
+      "sessions": "sessions: tuple[RunSessionInfo, ...] = ()",
+      "processes": "processes: tuple[ProcessInfo, ...] = ()",
+      "in_flight": "in_flight: int = 0",
+      "<field_order>": "run, sessions, processes, in_flight"
+    },
+    "workflow_controller.plugin.run_driver.RunWorldOpDriver": {
+      "<class>": "class API(Protocol)",
+      "handle_world_op": "sync (self, world: RunWorld, op: str, args: Mapping[str, Any]) -> tuple[dict[str, Any], bool, list[RunAction]]"
+    },
+    "workflow_controller.plugin.run_driver.SessionActivated": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunNotification)",
+      "session_id": "session_id: str",
+      "context": "context: str | None = None",
+      "ok": "ok: bool = True",
+      "error": "error: str | None = None",
+      "<field_order>": "session_id, context, ok, error"
+    },
+    "workflow_controller.plugin.run_driver.SessionControlApplied": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunNotification)",
+      "session_id": "session_id: str",
+      "operation": "operation: str",
+      "<field_order>": "session_id, operation"
+    },
+    "workflow_controller.plugin.run_driver.SessionOutcomeNotification": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunNotification)",
+      "outcome": "outcome: SessionOutcome",
+      "<field_order>": "outcome"
+    },
+    "workflow_controller.plugin.run_driver.SessionOutcomeReplayed": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunNotification)",
+      "session_id": "session_id: str",
+      "outcome": "outcome: SessionOutcome | None",
+      "<field_order>": "session_id, outcome"
+    },
+    "workflow_controller.plugin.run_driver.SessionSpec": {
+      "<class>": "@dataclass(frozen=True)\nclass API",
+      "name": "name: str",
+      "prompt": "prompt: str",
+      "cwd": "cwd: str",
+      "agent_name": "agent_name: str = ''",
+      "model": "model: str | None = None",
+      "provider_index": "provider_index: int | None = None",
+      "allowed_tools": "allowed_tools: tuple[str, ...] | None = None",
+      "permission_mode": "permission_mode: str = 'bypassPermissions'",
+      "reviewer_profile": "reviewer_profile: str | None = None",
+      "loop": "loop: LoopConfig | None = None",
+      "max_turns": "max_turns: int | None = None",
+      "max_budget_usd": "max_budget_usd: float | None = None",
+      "env_overrides": "env_overrides: Mapping[str, str] | None = None",
+      "config_overrides": "config_overrides: Mapping[str, Any] | None = None",
+      "plugin_metadata": "plugin_metadata: Mapping[str, dict[str, Any]] | None = None",
+      "assembly_fields": "sync (self) -> dict[str, Any]",
+      "refresh_overrides": "sync (self) -> dict[str, Any]",
+      "<field_order>": "name, prompt, cwd, agent_name, model, provider_index, allowed_tools, permission_mode, reviewer_profile, loop, max_turns, max_budget_usd, env_overrides, config_overrides, plugin_metadata"
+    },
+    "workflow_controller.plugin.run_driver.SetRunLabel": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunAction)",
+      "label": "label: str",
+      "<field_order>": "label"
+    },
+    "workflow_controller.plugin.run_driver.StartProcess": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunAction)",
+      "cmd": "cmd: str",
+      "cwd": "cwd: str",
+      "env": "env: Mapping[str, str] | None = None",
+      "context": "context: str | None = None",
+      "stream": "stream: bool = True",
+      "<field_order>": "cmd, cwd, env, context, stream"
+    },
+    "workflow_controller.plugin.run_driver.StartSession": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunAction)",
+      "spec": "spec: SessionSpec",
+      "role": "role: str = 'executor'",
+      "context": "context: str | None = None",
+      "<field_order>": "spec, role, context"
+    },
+    "workflow_controller.plugin.run_driver.TimerFired": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunNotification)",
+      "timer_id": "timer_id: str",
+      "<field_order>": "timer_id"
+    },
+    "workflow_controller.plugin.workspace.AbandonScope": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunAction)",
+      "scope_id": "scope_id: str",
+      "expected_scope_epoch": "expected_scope_epoch: int",
+      "client_op_id": "client_op_id: str",
+      "context": "context: str | None = None",
+      "<field_order>": "scope_id, expected_scope_epoch, client_op_id, context"
+    },
+    "workflow_controller.plugin.workspace.CommitScopeTerminal": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunAction)",
+      "scope_id": "scope_id: str",
+      "client_op_id": "client_op_id: str",
+      "context": "context: str | None = None",
+      "<field_order>": "scope_id, client_op_id, context"
+    },
+    "workflow_controller.plugin.workspace.IntegrateScope": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunAction)",
+      "scope_id": "scope_id: str",
+      "client_op_id": "client_op_id: str",
+      "receipt": "receipt: str | None = None",
+      "context": "context: str | None = None",
+      "<field_order>": "scope_id, client_op_id, receipt, context"
+    },
+    "workflow_controller.plugin.workspace.IntegrationLineRetracted": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunNotification)",
+      "new_root_head": "new_root_head: str",
+      "new_root_epoch": "new_root_epoch: int",
+      "target_commit": "target_commit: str",
+      "invalidated": "invalidated: tuple[tuple[str, int], ...] = ()",
+      "preserved": "preserved: tuple[str, ...] = ()",
+      "context": "context: str | None = None",
+      "<field_order>": "new_root_head, new_root_epoch, target_commit, invalidated, preserved, context"
+    },
+    "workflow_controller.plugin.workspace.PrepareScopeWorkspace": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunAction)",
+      "config": "config: WorkspaceTreeConfig",
+      "scope_key": "scope_key: str",
+      "client_op_id": "client_op_id: str",
+      "parent_scope_id": "parent_scope_id: str | None = None",
+      "scope_kind": "scope_kind: str = WorkspaceScopeKind.MAIN_WRITER",
+      "owner_ref": "owner_ref: str | None = None",
+      "writes": "writes: tuple[str, ...] = ()",
+      "context": "context: str | None = None",
+      "<field_order>": "config, scope_key, client_op_id, parent_scope_id, scope_kind, owner_ref, writes, context"
+    },
+    "workflow_controller.plugin.workspace.RebuildScriptDecl": {
+      "<class>": "@dataclass(frozen=True)\nclass API",
+      "cmd": "cmd: str",
+      "verify": "verify: str",
+      "<field_order>": "cmd, verify"
+    },
+    "workflow_controller.plugin.workspace.RestoreCommitted": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunAction)",
+      "scope_id": "scope_id: str",
+      "client_op_id": "client_op_id: str",
+      "context": "context: str | None = None",
+      "<field_order>": "scope_id, client_op_id, context"
+    },
+    "workflow_controller.plugin.workspace.RetractIntegrationLine": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunAction)",
+      "targets": "targets: tuple[RetractTarget, ...]",
+      "expected_root_epoch": "expected_root_epoch: int",
+      "client_op_id": "client_op_id: str",
+      "context": "context: str | None = None",
+      "<field_order>": "targets, expected_root_epoch, client_op_id, context"
+    },
+    "workflow_controller.plugin.workspace.RetractTarget": {
+      "<class>": "@dataclass(frozen=True)\nclass API",
+      "scope_id": "scope_id: str",
+      "checkpoint_id": "checkpoint_id: str",
+      "<field_order>": "scope_id, checkpoint_id"
+    },
+    "workflow_controller.plugin.workspace.ScopeAbandoned": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunNotification)",
+      "scope_id": "scope_id: str",
+      "new_scope_epoch": "new_scope_epoch: int",
+      "abandoned_descendants": "abandoned_descendants: tuple[tuple[str, int], ...] = ()",
+      "context": "context: str | None = None",
+      "<field_order>": "scope_id, new_scope_epoch, abandoned_descendants, context"
+    },
+    "workflow_controller.plugin.workspace.ScopeIntegrated": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunNotification)",
+      "scope_id": "scope_id: str",
+      "parent_scope_id": "parent_scope_id: str",
+      "new_parent_head": "new_parent_head: str",
+      "integrated_paths": "integrated_paths: tuple[str, ...] = ()",
+      "context": "context: str | None = None",
+      "<field_order>": "scope_id, parent_scope_id, new_parent_head, integrated_paths, context"
+    },
+    "workflow_controller.plugin.workspace.ScopeIntegrationRejected": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunNotification)",
+      "scope_id": "scope_id: str",
+      "parent_scope_id": "parent_scope_id: str",
+      "conflict_paths": "conflict_paths: tuple[str, ...] = ()",
+      "base_commit": "base_commit: str = ''",
+      "writer_head": "writer_head: str = ''",
+      "parent_head": "parent_head: str = ''",
+      "context": "context: str | None = None",
+      "<field_order>": "scope_id, parent_scope_id, conflict_paths, base_commit, writer_head, parent_head, context"
+    },
+    "workflow_controller.plugin.workspace.ScopeTerminalCommitted": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunNotification)",
+      "scope_id": "scope_id: str",
+      "commit": "commit: str",
+      "checkpoint_id": "checkpoint_id: str",
+      "context": "context: str | None = None",
+      "<field_order>": "scope_id, commit, checkpoint_id, context"
+    },
+    "workflow_controller.plugin.workspace.ScopeWorkspacePrepared": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunNotification)",
+      "scope_id": "scope_id: str",
+      "scope_epoch": "scope_epoch: int",
+      "base_commit": "base_commit: str",
+      "integration_base_commit": "integration_base_commit: str",
+      "workspace_path": "workspace_path: str",
+      "context": "context: str | None = None",
+      "<field_order>": "scope_id, scope_epoch, base_commit, integration_base_commit, workspace_path, context"
+    },
+    "workflow_controller.plugin.workspace.WorkspaceActionFailed": {
+      "<class>": "@dataclass(frozen=True)\nclass API(RunNotification)",
+      "action": "action: str",
+      "client_op_id": "client_op_id: str",
+      "error": "error: str",
+      "context": "context: str | None = None",
+      "<field_order>": "action, client_op_id, error, context"
+    },
+    "workflow_controller.plugin.workspace.WorkspaceScopeKind": {
+      "<class>": "class API(StrEnum)",
+      "MAIN_WRITER": "MAIN_WRITER = 'main_writer'",
+      "SUBAGENT": "SUBAGENT = 'subagent'"
+    },
+    "workflow_controller.plugin.workspace.WorkspaceTreeConfig": {
+      "<class>": "@dataclass(frozen=True)\nclass API",
+      "root_dir": "root_dir: str",
+      "conflict_policy": "conflict_policy: str = 'git_merge'",
+      "retain_after_merge": "retain_after_merge: bool = False",
+      "claims_enforce": "claims_enforce: bool = False",
+      "merge": "merge: tuple[str, ...] = ()",
+      "writer_local": "writer_local: tuple[str, ...] = ()",
+      "shared_readonly": "shared_readonly: tuple[str, ...] = ()",
+      "shared_exclusive": "shared_exclusive: tuple[str, ...] = ()",
+      "external": "external: tuple[str, ...] = ()",
+      "rebuild_scripts": "rebuild_scripts: Mapping[str, RebuildScriptDecl] = field(default_factory=dict)",
+      "<field_order>": "root_dir, conflict_policy, retain_after_merge, claims_enforce, merge, writer_local, shared_readonly, shared_exclusive, external, rebuild_scripts"
+    },
+    "workflow_controller.event.event_bus.EventBus": {
+      "<class>": "class API",
+      "__init__": "sync (self, store_router: EventStoreRouter, type_registry: EventTypeRegistry) -> None",
+      "type_registry": "@property sync (self) -> EventTypeRegistry",
+      "start": "sync (self) -> None",
+      "stop": "async (self) -> None",
+      "register_type": "sync (self, td: EventTypeDef) -> None",
+      "observe": "sync (self, event_type: Any, handler: Observer) -> None",
+      "observe_awaited": "sync (self, event_type: Any, handler: Observer) -> None",
+      "observe_all": "sync (self, handler: Observer) -> None",
+      "observe_all_awaited": "sync (self, handler: Observer) -> None",
+      "intercept": "sync (self, event_type: Any, handler: Interceptor, *, priority: int=0) -> None",
+      "detach_interceptor": "sync (self, event_type: Any, handler: Interceptor) -> None",
+      "detach_observer": "sync (self, event_type: Any, handler: Observer) -> None",
+      "detach_awaited_observer": "sync (self, event_type: Any, handler: Observer) -> None",
+      "emit": "async (self, event: Event) -> InterceptResult | None",
+      "emit_ephemeral": "async (self, event: Event) -> None"
+    },
+    "workflow_controller.event.event_bus.InterceptResult": {
+      "<class>": "@dataclass\nclass API",
+      "action": "action: str",
+      "feedback": "feedback: str = ''",
+      "reason": "reason: str = ''",
+      "source": "source: str = ''",
+      "<field_order>": "action, feedback, reason, source"
+    },
+    "workflow_controller.event.event_bus.Interceptor": {
+      "<value>": "Interceptor = Callable[[Event], Awaitable[InterceptResult | None]]"
+    },
+    "workflow_controller.event.event_bus.Observer": {
+      "<value>": "Observer = Callable[[Event], Awaitable[None]]"
+    },
+    "workflow_controller.driver.hooks.DriverHooks": {
+      "<class>": "@dataclass\nclass API",
+      "session_id": "session_id: str",
+      "hook_server_base_url": "hook_server_base_url: str | None = None",
+      "on_pre_tool_use": "on_pre_tool_use: HookHandler | None = None",
+      "on_post_tool_use": "on_post_tool_use: ToolNotificationHandler | None = None",
+      "file_change_hook_url": "file_change_hook_url: str | None = None",
+      "file_changes_enabled": "file_changes_enabled: Callable[[], bool] | None = None",
+      "on_stop": "on_stop: HookHandler | None = None",
+      "on_subagent_start": "on_subagent_start: SubagentHandler | None = None",
+      "on_subagent_progress": "on_subagent_progress: SubagentHandler | None = None",
+      "on_subagent_stop": "on_subagent_stop: SubagentHandler | None = None",
+      "subagent_progress_bridge": "subagent_progress_bridge: SubagentProgressBridge | None = None",
+      "on_gate_question": "on_gate_question: GateQuestionHandler | None = None",
+      "get_overlays": "get_overlays: OverlaysGetter | None = None",
+      "auto_compaction": "auto_compaction: bool = False",
+      "runtime_hook_config_valid": "runtime_hook_config_valid: Callable[[], bool] | None = None",
+      "<field_order>": "session_id, hook_server_base_url, on_pre_tool_use, on_post_tool_use, file_change_hook_url, file_changes_enabled, on_stop, on_subagent_start, on_subagent_progress, on_subagent_stop, subagent_progress_bridge, on_gate_question, get_overlays, auto_compaction, runtime_hook_config_valid"
+    },
+    "workflow_controller.driver.hooks.GateQuestionHandler": {
+      "<value>": "GateQuestionHandler = Callable[[str, dict[str, Any]], Awaitable[str]]"
+    },
+    "workflow_controller.driver.hooks.HookHandler": {
+      "<value>": "HookHandler = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any] | None]]"
+    },
+    "workflow_controller.driver.hooks.OverlaysGetter": {
+      "<value>": "OverlaysGetter = Callable[[], dict[str, Any]]"
+    },
+    "workflow_controller.driver.hooks.SubagentHandler": {
+      "<value>": "SubagentHandler = Callable[[str, dict[str, Any]], Awaitable[None]]"
+    },
+    "workflow_controller.driver.hooks.SubagentProgressBridge": {
+      "<class>": "class API",
+      "__init__": "sync (self) -> None",
+      "register": "sync (self, monitor: Any) -> None",
+      "unregister": "sync (self, monitor: Any) -> None",
+      "notify_started": "async (self, child_thread_id: str) -> None",
+      "notify_stopped": "async (self, child_thread_id: str) -> None"
+    },
+    "workflow_controller.driver.hooks.ToolNotificationHandler": {
+      "<value>": "ToolNotificationHandler = Callable[[str, dict[str, Any]], Awaitable[None]]"
+    },
+    "workflow_controller.driver.protocol.Driver": {
+      "<class>": "class API(ABC)",
+      "evaluation_default_model": "evaluation_default_model: str = ''",
+      "provider_env_builder": "provider_env_builder = DEFAULT_PROVIDER_ENV_BUILDER",
+      "continues_turn_on_stop_block": "continues_turn_on_stop_block: bool = False",
+      "__init__": "sync (self, *, permission_mode: str='bypassPermissions') -> None",
+      "is_running": "@property @abstractmethod sync (self) -> bool",
+      "prepare_model_and_env": "sync (self, requested_model: str, *, settings: ProviderSettings | None, host_env: dict[str, str], env_overrides: dict[str, str] | None=None, for_provider_probe: bool=False) -> tuple[str, dict[str, str]]",
+      "query": "@abstractmethod sync (self, prompt: str, *, iteration: int=1, session_id: str='', model: str='', cwd: str | None=None, max_turns: int | None=None, allowed_tools: list[str] | None=None, disallowed_tools: list[str] | None=None, permission_mode: str='', env: dict[str, str] | None=None, provider_binding: SubscriptionBinding | None=None, hooks: DriverHooks | None=None, system_prompt: str='', agent_name: str='') -> AsyncIterator[Event]",
+      "prepare_and_query": "async-generator (self, prompt: str, *, cwd: str | None=None, env: dict[str, str] | None=None, provider_binding: SubscriptionBinding | None=None, hooks: DriverHooks | None=None, iteration: int=1, session_id: str='', model: str='', max_turns: int | None=None, allowed_tools: list[str] | None=None, disallowed_tools: list[str] | None=None, permission_mode: str='', system_prompt: str='', agent_name: str='') -> AsyncIterator[Event]",
+      "query_for_evaluation": "sync (self, prompt: str, *, model: str | None, env: dict[str, str], provider_binding: SubscriptionBinding | None=None) -> AsyncIterator[Event]",
+      "query_for_worker_probe": "async-generator (self, prompt: str, *, model: str, cwd: str, env: dict[str, str], provider_binding: SubscriptionBinding | None=None) -> AsyncIterator[Event]",
+      "stop": "@abstractmethod async (self) -> None",
+      "kill": "async (self) -> None",
+      "update_session_title": "sync (self, native_session_id: str, name: str) -> bool",
+      "refresh_hooks": "sync (self, project_dir: Path, *, hook_server_active: bool, hook_server_host: str, hook_server_port: int) -> None",
+      "prepare_execution": "async (self, project_dir: Path | None, *, provider_binding: SubscriptionBinding | None, env: dict[str, str], hooks: DriverHooks | None) -> None"
+    },
+    "workflow_controller.driver.protocol.SubscriptionBinding": {
+      "<class>": "@dataclass(frozen=True)\nclass API",
+      "home": "home: Path",
+      "<field_order>": "home"
+    },
+    "workflow_controller.driver.factory.create_driver": {
+      "<function>": "sync (runtime: str | None=None, *, for_provider_probe: bool=False, **kwargs: Any) -> Driver"
+    },
+    "workflow_controller.driver.factory.resolve_runtime": {
+      "<function>": "sync (runtime: str | None=None, *, default: str | None=None) -> str"
+    }
+  },
+  "manifest": [
+    "routes:",
+    "  stable:",
+    "    - [POST, \"/api/v1/runs\", [201, 422]]",
+    "    - [GET, \"/api/v1/runs\", []]",
+    "    - [GET, \"/api/v1/runs/{run_id}\", [404]]",
+    "    - [GET, \"/api/v1/runs/{run_id}/state\", [404]]",
+    "    - [POST, \"/api/v1/runs/{run_id}/pause\", [202, 404, 409]]",
+    "    - [POST, \"/api/v1/runs/{run_id}/resume\", [202, 404, 409, 422]]",
+    "    - [POST, \"/api/v1/runs/{run_id}/stop\", [202, 404, 409]]",
+    "    - [POST, \"/api/v1/runs/{run_id}/restart\", [202]]",
+    "    - [POST, \"/api/v1/runs/{run_id}/steer\", [202]]",
+    "    - [POST, \"/api/v1/runs/{run_id}/driver/op\", [404, 422, 503]]",
+    "    - [POST, \"/api/v1/runs/{run_id}/export\", [404, 409]]",
+    "    - [GET, \"/api/v1/runs/{run_id}/export/{task_id}\", [404]]",
+    "    - [POST, \"/api/v1/runs/{run_id}/export/{task_id}/cancel\", [404]]",
+    "    - [GET, \"/api/v1/runs/{run_id}/export/{task_id}/download\", [404, 409, 410]]",
+    "    - [GET, \"/api/v1/runs/{run_id}/events\", [404, 422]]",
+    "    - [POST, \"/api/v1/runs/{run_id}/sessions/{session_id}/pause\", [202]]",
+    "    - [POST, \"/api/v1/runs/{run_id}/sessions/{session_id}/resume\", [202]]",
+    "    - [POST, \"/api/v1/runs/{run_id}/sessions/{session_id}/stop\", [202]]",
+    "    - [POST, \"/api/v1/runs/{run_id}/sessions/{session_id}/inject\", [202]]",
+    "    - [POST, \"/api/v1/runs/{run_id}/sessions/{session_id}/send\", [202]]",
+    "    - [DELETE, \"/api/v1/runs/{run_id}\", []]",
+    "    - [GET, \"/api/v1/sessions\", []]",
+    "    - [GET, \"/api/v1/sessions/{session_id}\", []]",
+    "    - [GET, \"/api/v1/sessions/{session_id}/transcript-source\", []]",
+    "    - [POST, \"/api/v1/sessions/start\", [400]]",
+    "    - [POST, \"/api/v1/sessions/stop-all\", []]",
+    "    - [POST, \"/api/v1/sessions/{session_id}/stop\", [409]]",
+    "    - [POST, \"/api/v1/sessions/{session_id}/pause\", [409]]",
+    "    - [POST, \"/api/v1/sessions/{session_id}/play\", [400, 409]]",
+    "    - [POST, \"/api/v1/sessions/{session_id}/resume\", [400, 409]]",
+    "    - [PUT, \"/api/v1/sessions/{session_id}/reviewer-mode\", [400]]",
+    "    - [PUT, \"/api/v1/sessions/{session_id}/reviewer-task-goal\", [400]]",
+    "    - [POST, \"/api/v1/sessions/{session_id}/restart\", [400, 409]]",
+    "    - [DELETE, \"/api/v1/sessions/{session_id}\", [400, 500]]",
+    "    - [POST, \"/api/v1/sessions/{session_id}/inject\", [409]]",
+    "    - [POST, \"/api/v1/sessions/{session_id}/send\", [400, 409, 422]]",
+    "    - [GET, \"/api/v1/config\", []]",
+    "    - [PUT, \"/api/v1/config\", [400]]",
+    "    - [POST, \"/api/v1/config/load-from-dir\", []]",
+    "    - [POST, \"/api/v1/config/save\", []]",
+    "    - [GET, \"/api/v1/project-config\", []]",
+    "    - [PUT, \"/api/v1/project-config\", []]",
+    "    - [POST, \"/api/v1/recent-dirs\", []]",
+    "    - [DELETE, \"/api/v1/recent-dirs\", []]",
+    "    - [GET, \"/api/v1/auth/status\", [503]]",
+    "    - [GET, \"/api/v1/auth/keys\", [503]]",
+    "    - [POST, \"/api/v1/auth/keys\", [400, 409, 503]]",
+    "    - [DELETE, \"/api/v1/auth/keys/{provider_index}\", [404, 409, 503]]",
+    "    - [POST, \"/api/v1/auth/activate\", [503]]",
+    "    - [POST, \"/api/v1/auth/test\", [503]]",
+    "    - [POST, \"/api/v1/auth/keys/{provider_index}/test\", [503]]",
+    "    - [POST, \"/api/v1/auth/test-key\", [400, 503]]",
+    "    - [POST, \"/api/v1/auth/save-provider\", [400, 409, 503]]",
+    "    - [GET, \"/api/v1/auth/settings\", [503]]",
+    "    - [PUT, \"/api/v1/auth/settings\", [400, 409, 503]]",
+    "    - [GET, \"/api/v1/health\", []]",
+    "    - [GET, \"/api/v1/pipeline\", []]",
+    "    - [GET, \"/api/v1/sessions/{session_id}/pipeline\", []]",
+    "    - [GET, \"/api/v1/usage\", []]",
+    "    - [GET, \"/api/v1/events\", []]",
+    "    - [GET, \"/api/v1/events/stream\", []]",
+    "  experimental:",
+    "    - [GET, \"/api/v1/sessions/{session_id}/subagent-hint\", []]",
+    "    - [POST, \"/api/v1/sessions/{session_id}/subagent-hint\", []]",
+    "    - [DELETE, \"/api/v1/sessions/{session_id}/subagent-hint/{subagent_type}\", []]",
+    "    - [DELETE, \"/api/v1/sessions/{session_id}/subagent-hint\", []]",
+    "    - [GET, \"/api/v1/project/subagent-hint\", []]",
+    "    - [POST, \"/api/v1/project/subagent-hint\", []]",
+    "    - [DELETE, \"/api/v1/project/subagent-hint/{subagent_type}\", []]",
+    "    - [DELETE, \"/api/v1/project/subagent-hint\", []]",
+    "    - [GET, \"/api/v1/sessions/{session_id}/instructions\", []]",
+    "    - [POST, \"/api/v1/sessions/{session_id}/instructions\", []]",
+    "    - [DELETE, \"/api/v1/sessions/{session_id}/instructions\", []]",
+    "    - [GET, \"/api/v1/project/instructions\", []]",
+    "    - [POST, \"/api/v1/project/instructions\", []]",
+    "    - [DELETE, \"/api/v1/project/instructions\", []]",
+    "    - [GET, \"/api/v1/sessions/{session_id}/agents\", []]",
+    "    - [GET, \"/api/v1/project/agents\", []]",
+    "    - [GET, \"/api/v1/sessions/opencode\", []]",
+    "    - [POST, \"/api/v1/sessions/import\", []]",
+    "    - [GET, \"/api/v1/sessions/claude\", []]",
+    "    - [POST, \"/api/v1/sessions/import-claude\", []]",
+    "    - [GET, \"/api/v1/session/providers\", []]",
+    "    - [POST, \"/api/v1/session/test-model\", []]",
+    "    - [GET, \"/api/v1/list-directory\", []]",
+    "    - [GET, \"/api/v1/sessions/{session_id}/chain\", []]",
+    "  internal:",
+    "    - [GET, \"/api/v1/plugins\", []]",
+    "    - [POST, \"/api/v1/plugins/{name}/toggle\", []]",
+    "    - [POST, \"/api/v1/plugins/install\", []]",
+    "    - [GET, \"/api/v1/plugins/{name}/config\", []]",
+    "    - [PUT, \"/api/v1/plugins/{name}/config\", []]",
+    "    - [GET, \"/api/v1/plugins/breather/builtin-instructions/{kind}\", [404]]",
+    "    - [POST, \"/api/v1/plugins/breather/template\", [400]]",
+    "    - [POST, \"/api/v1/sessions/{session_id}/cancel-handoff\", []]",
+    "    - [GET, \"/api/v1/sessions/{session_id}/watchdog/alerts\", []]",
+    "sse_event_names:",
+    "  - claude_event",
+    "  - session_update",
+    "  - pipeline_update",
+    "  - usage_update",
+    "  - config_update",
+    "  - auth_update",
+    "  - handoff_update",
+    "  - loop_update",
+    "  - server_reload",
+    "fault_event_types:",
+    "  - fault.subagent_timeout",
+    "  - fault.file_stall",
+    "  - fault.keyword_detected",
+    "event_payload_fields:",
+    "  events_row:",
+    "    source: session/events.py（Event.to_dict）",
+    "    fields: [id, session_id, iteration, timestamp, event_type, data, run_id, context]",
+    "  run_events_row:",
+    "    source: store/event_store.py（_row_to_run_event）",
+    "    fields: [id, run_id, context, timestamp, event_type, data]",
+    "  event_info:",
+    "    source: api/event_api.py",
+    "    fields: [rowid, session_id, event_type, iteration, timestamp, data, run_id, context]",
+    "  session_outcome:",
+    "    source: session/events.py（SessionOutcome.to_payload）",
+    "    fields: [session_id, kind, stop_reason, last_error, result_digest, iteration, context]",
+    "  config_update:",
+    "    source: api/config_api.py + api/http/routes/common.py（段组合）",
+    "    fields: [brand_name, project_dir, skills_path, agents_path, hook_server, reviewer, sessions, watchdog, recent_dirs]",
+    "    note: 另按宿主装配期注入的领域配置段动态追加键",
+    "  fault_alert:",
+    "    source: watchdog/state.py（Alert.to_dict）",
+    "    fields: [alert_id, rule, severity, session_id, message, agent_id, agent_type, started_at, elapsed_seconds, threshold_seconds, file_path, stall_count, keyword, timestamp]"
+  ]
+}

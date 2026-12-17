@@ -1,0 +1,27 @@
+# 内核事件链的兼容边界
+
+第一次重构只替换内核内部实现。工作流对上的 HTTP 和 Python 入口、工作流向下使用的执行接口，以及应用直接使用的内核 API 都保留原签名、同步或异步形式与生效时机。控制器、插件和客户端无需接入新对象。
+
+## 调用与共享状态
+
+| 调用方 | 真实路径 | 保持的行为 |
+| --- | --- | --- |
+| 工作流客户端 | `RunAPI.pause/resume` → `RunCoordinator` → `_GroupControlEngine` | 手动暂停先记账和通知，再终止脚本。恢复失败的成员保留暂停标记，重试成功后才清除。保留传给驱动的 payload。 |
+| 独立会话 | `SessionAPI.start` → `Orchestrator` → `SessionPool.create` | 归属回调执行时已经能读到同一实例。回调返回真代表会话记录已在同一事务写入，池不重复写入。工作流成员仍由 Run 入口控制。 |
+| 状态观察者 | `EventBus.emit` → `EventStoreRouter` → `EventStore`，再执行拦截与观察 | 原事件对象携带归属信息。等待型观察者完成后，普通观察者入队，调用者取得拦截结果。临时事件不写库。 |
+| 脚本和驱动 | `RunHost` → `EventStore` 写入进程输出、退出与 Run 事件 | 直接写入的行沿用原路径。不会为了通知而重复追加。 |
+
+启动时仍由原宿主装配事件路由器、类型注册表和总线。重新打开原数据库时沿用会话与 Run 两套持久主键及游标。会话事件以 UUID 去重，Run 事件逐条追加。跟踪退出事件沿用现有数据结构，不引入命令表或新的进程序号恢复协议。
+
+## 验证
+
+在仓库根目录使用 Python 3.12。基线取自主干 `0fc47e3`。固定清单涵盖 107 个选定导出符号和 HTTP/SSE 清单，方法体和私有实现允许变化。每次调整都要运行行为用例，避免只检查签名。
+
+```bash
+uv run python tests/compat/axcor/verify_axcor_compat.py .
+uv run python tests/compat/axcor/verify_axcor_behavior.py .
+uv run pytest -q @tests/compat/axcor/Axcor-行为回归用例.txt
+uv run pytest -q packages/kernel/kernel_tests/unit/run_plane/test_kernel_boundary.py
+```
+
+清单用例和新增行为测试也随完整 pytest 执行。独立连接应在拦截时就能读到已提交的事件。写入失败不能通知观察者，取消等待中的调用不能撤销已提交的行。重新订阅后仍能通过原有 API 按游标补读。
