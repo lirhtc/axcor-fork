@@ -17,7 +17,10 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
+import sqlite3
+from contextlib import closing
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
@@ -28,9 +31,11 @@ from workflow_controller.config.settings import (
     AppConfig,
     HookServerConfig,
     ReviewerConfig,
+    SessionConfig,
 )
 from workflow_controller.core.orchestrator import Orchestrator
 from workflow_controller.core.run_coordinator import RunCoordinator
+from workflow_controller.core.runs import RunKind, RunStatus
 from workflow_controller.core.session_run_affiliation import SessionRunAffiliationService
 
 if TYPE_CHECKING:
@@ -162,7 +167,7 @@ async def test_host_orders_recovery_before_sync_assembly(tmp_path, monkeypatch):
     ]
 
 
-@pytest.mark.parametrize("stage", ["start", "affiliation", "recovery", "cancel", "api"])
+@pytest.mark.parametrize("stage", ["affiliation", "recovery", "cancel", "api"])
 async def test_boot_failure_stops_owned_resources_before_retry(tmp_path, monkeypatch, stage):
     """恢复前后分别失败，确认未返回 API、消费者终止、同目录可立即重试。"""
     from workflow_controller.api import core_api
@@ -196,9 +201,7 @@ async def test_boot_failure_stops_owned_resources_before_retry(tmp_path, monkeyp
         fail = RuntimeError(stage)
         assemble = MagicMock(side_effect=fail)
         patch.setattr(core_api, "create_core_api", assemble)
-        if stage == "start":
-            patch.setattr(Orchestrator, "_maybe_start_reviewer", AsyncMock(side_effect=fail))
-        elif stage == "affiliation":
+        if stage == "affiliation":
             patch.setattr(
                 SessionRunAffiliationService, "recover_at_boot", AsyncMock(side_effect=fail)
             )
@@ -210,7 +213,7 @@ async def test_boot_failure_stops_owned_resources_before_retry(tmp_path, monkeyp
             await boot(config, path, settings_dir=tmp_path)
         assert exc.value is fail
         assert assemble.call_count == int(stage == "api")
-        assert order == (["host"] if stage in ("start", "affiliation") else ["runs", "host"])
+        assert order == (["host"] if stage == "affiliation" else ["runs", "host"])
 
     retry, _ = await boot(config, path, settings_dir=tmp_path)
     await retry.shutdown()
@@ -258,3 +261,140 @@ async def test_cancel_during_recovery_waits_for_cleanup(tmp_path, monkeypatch):
         with pytest.raises(asyncio.CancelledError, match="first"):
             await task
         assert stopped.is_set()
+
+
+async def test_start_failure_preserves_terminal_sessions_on_retry(tmp_path, monkeypatch):
+    """启动中断不能把历史终态变成可恢复的暂停，也不能阻止容器收尾。"""
+    monkeypatch.chdir(tmp_path)
+    config = AppConfig(
+        project_dir=str(tmp_path),
+        hook_server=HookServerConfig(enabled=False),
+        reviewer=ReviewerConfig(enabled=False),
+    )
+    host = Orchestrator(config)
+    run = await host.run_store.create("group", "", kind=RunKind.CONTAINER)
+    for state, reason in (("completed", "evaluator_complete"), ("failed", "error")):
+        await host.event_router.store_session(
+            state,
+            name=state,
+            config_json=SessionConfig(name=state, run_id=run.run_id).model_dump_json(),
+            state=state,
+            loop_status="no",
+            stop_reason=reason,
+            last_stop_reason=reason,
+            created_at="2026-01-01",
+            last_activity="2026-01-02",
+        )
+        await host.run_store.attach_session(run.run_id, state)
+    host.run_store.close()
+
+    def history():
+        """用独立连接核对整行。"""
+        with closing(sqlite3.connect(host.event_router.db_path)) as conn:
+            return conn.execute("SELECT * FROM sessions ORDER BY id").fetchall()
+
+    before = history()
+    path = tmp_path / "config.yaml"
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            Orchestrator, "_maybe_start_reviewer", AsyncMock(side_effect=RuntimeError("startup"))
+        )
+        with pytest.raises(RuntimeError, match="startup"):
+            await boot(config, path, settings_dir=tmp_path)
+    assert history() == before
+    retry, _ = await boot(config, path, settings_dir=tmp_path)
+    try:
+        for sid in ("completed", "failed"):
+            assert retry.pool.get(sid) is not None
+            assert retry.is_terminal(sid)
+            assert not retry.is_resumable(sid)
+        assert (await retry.run_store.get(run.run_id)).status == RunStatus.COMPLETED
+    finally:
+        await retry.shutdown()
+        retry.run_store.close()
+
+
+@pytest.mark.parametrize("failure", ["cancel", "register"])
+async def test_start_rollback_releases_services_despite_cleanup_errors(
+    tmp_path, monkeypatch, failure
+):
+    """Hook 启动双取消或注册异常时，清理按序执行一次，最后释放锁。"""
+    from workflow_controller.core.reviewer import HookDecisionEmitter, ReviewerInterceptor
+    from workflow_controller.hooks.server import HookServer
+    from workflow_controller.plugin.base import PluginConfig
+
+    config = AppConfig(
+        project_dir=str(tmp_path),
+        hook_server=HookServerConfig(enabled=True),
+        reviewer=ReviewerConfig(enabled=False),
+    )
+    orch = Orchestrator(config)
+    plugin = MagicMock()
+    cfg = PluginConfig(name="probe", version="1", enabled=True)
+    monkeypatch.setattr(
+        orch.plugin_registry, "discover", lambda: [(cfg, tmp_path, lambda *_: plugin)]
+    )
+    entering, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    steps = []
+    error = RuntimeError("register")
+    reviewer = AsyncMock()
+
+    async def start_hook(_):
+        """精确停在 Hook 启动中。"""
+        entering.set()
+        if failure == "cancel":
+            await asyncio.Future()
+
+    async def stop_hook(_):
+        """让第二次取消发生在 Hook 清理中。"""
+        steps.append("hook")
+        cleaning.set()
+        await release.wait()
+        raise OSError("hook cleanup")
+
+    async def start_reviewer():
+        """使用可验证停止次数的 Reviewer。"""
+        setattr(orch, "_reviewer", reviewer)
+
+    async def stop_emitter(_):
+        """第一步清理失败，后续资源仍须释放。"""
+        steps.append("emitter")
+        raise RuntimeError("emitter cleanup")
+
+    monkeypatch.setattr(HookServer, "start", start_hook)
+    monkeypatch.setattr(HookServer, "stop_server", stop_hook)
+    monkeypatch.setattr(orch, "_refresh_runtime_hooks", MagicMock())
+    monkeypatch.setattr(orch, "_maybe_start_reviewer", start_reviewer)
+    monkeypatch.setattr(ReviewerInterceptor, "register", MagicMock(side_effect=error))
+    monkeypatch.setattr(HookDecisionEmitter, "shutdown", stop_emitter)
+    reviewer.stop.side_effect = lambda: steps.append("reviewer")
+    plugin.uninstall.side_effect = lambda: steps.append("plugin")
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(orch.start())
+        await entering.wait()
+        processor = getattr(orch.bus, "_processor")
+        assert orch.plugin_registry.plugins == [plugin]
+        if failure == "cancel":
+            task.cancel("first")
+            await cleaning.wait()
+            task.cancel("second")
+            await asyncio.sleep(0)
+            release.set()
+            assert not task.done()
+            with pytest.raises(asyncio.CancelledError, match="first"):
+                await task
+            assert steps == ["hook", "plugin"]
+        else:
+            release.set()
+            with pytest.raises(RuntimeError) as exc:
+                await task
+            assert exc.value is error
+            assert steps == ["emitter", "reviewer", "hook", "plugin"]
+    assert getattr(orch, "_hook_decision_emitter") is None
+    assert getattr(orch, "_reviewer_interceptor") is None
+    assert orch.reviewer is None and not orch.hook_server_active
+    assert not orch.plugin_registry.plugins
+    assert processor.done() and getattr(orch.bus, "_processor") is None
+    assert getattr(orch, "_instance_lock_fd") is None
+    with (tmp_path / ".workflow-controller" / "controller.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

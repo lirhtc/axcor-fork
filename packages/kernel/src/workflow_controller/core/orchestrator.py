@@ -410,10 +410,28 @@ class Orchestrator:
         try:
             await self._start_services()
         except BaseException:
-            # Hook Server 自行回滚后已释放实例锁，不能再对同一目录执行关停。
-            if self._instance_lock_fd is not None:
-                await rollback_startup(self.shutdown)
+            await rollback_startup(self._rollback_start)
             raise
+
+    async def _rollback_start(self) -> None:
+        """只回收启动资源。此时池中只有历史会话，停止它们会改写持久化终态。"""
+        # 逆序释放。即使某个回调失败，也会继续执行其余回调，最后释放目录锁。
+        async with contextlib.AsyncExitStack() as cleanup:
+            cleanup.callback(_release_instance_lock, self._instance_lock_fd)
+            self._instance_lock_fd = None
+            cleanup.push_async_callback(self.bus.stop)
+            if self._hook_server is not None:
+                cleanup.callback(self._plugin_registry.unload_all)
+                cleanup.push_async_callback(self._hook_server.stop_server)
+                self._hook_server = None
+            if self._reviewer is not None:
+                cleanup.push_async_callback(self._reviewer.stop)
+                self._reviewer = None
+            self._reviewer_runner = None
+            self._reviewer_interceptor = None
+            if self._hook_decision_emitter is not None:
+                cleanup.push_async_callback(self._hook_decision_emitter.shutdown)
+                self._hook_decision_emitter = None
 
     async def _start_services(self) -> None:
         """取得目录锁后加载会话，再启动总线、插件和 Reviewer。"""
@@ -1234,40 +1252,18 @@ class Orchestrator:
         generator.write_settings((project_dir or Path.cwd()).resolve())
 
     async def _start_hook_server(self) -> None:
-        """启动 hook server 并刷新 runtime hooks；失败时回滚已启动的部分再抛启动错误。"""
+        """启动并刷新 Hook 配置，资源统一由 start 回滚。"""
         self._hook_server = self._build_hook_server()
         self._plugin_registry.load(self, self._hook_server)
         try:
             await self._hook_server.start()
             self._refresh_runtime_hooks(self.config.runtime, Path(self.config.project_dir))
-        except (Exception, asyncio.CancelledError) as exc:
-            hook_server = self._hook_server
-            host = hook_server.host
-            port = self.effective_hook_server_port
-            self._hook_server = None
-            try:
-                await self._roll_back_hook_server_start(hook_server)
-            finally:
-                instance_lock_fd = self._instance_lock_fd
-                self._instance_lock_fd = None
-                _release_instance_lock(instance_lock_fd)
-            if isinstance(exc, asyncio.CancelledError):
-                raise
-            message = _hook_server_startup_error(host, port, exc)
+        except Exception as exc:
+            message = _hook_server_startup_error(
+                self._hook_server.host, self.effective_hook_server_port, exc
+            )
             logger.error(message)
             raise HookServerStartupError(message) from exc
-
-    async def _roll_back_hook_server_start(self, hook_server: HookServer) -> None:
-        """启动失败的回滚：停 hook server（再失败只告警）、卸载插件、停总线。"""
-        try:
-            await hook_server.stop_server()
-        except Exception as cleanup_exc:
-            logger.warning(
-                "Hook Server cleanup failed during startup rollback: %s",
-                cleanup_exc,
-            )
-        self._plugin_registry.unload_all()
-        await self.bus.stop()
 
     def _refresh_runtime_hooks(self, runtime: str | None, project_dir: Path) -> Driver:
         """让具体 driver 准备自己的本地 hook 配置。"""
