@@ -79,6 +79,14 @@ class ControlLeases:
                 )
             """)
 
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS kernel_effects (
+                    effect_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL REFERENCES kernel_leases(run_id) ON DELETE CASCADE,
+                    epoch INTEGER NOT NULL, kind TEXT NOT NULL
+                )
+            """)
+
     @contextmanager
     def transaction(self, *, write: bool = True) -> Iterator[sqlite3.Connection]:
         """Serialize ownership changes with conditional resource operations."""
@@ -191,3 +199,56 @@ class ControlLeases:
     def _read(conn: sqlite3.Connection, run_id: str) -> sqlite3.Row | None:
         """Read only the host-owned lease table."""
         return conn.execute("SELECT * FROM kernel_leases WHERE run_id=?", (run_id,)).fetchone()
+
+    def begin_effect(self, run_id: str, kind: str) -> Callable[[], None]:
+        """Reserve an external call in the same write order as a competing claim."""
+        with self.transaction() as conn:
+            if self._read(conn, run_id) is None:
+                return _noop
+            lease = self._current.get()
+            if lease is None or lease.run_id != run_id:
+                raise PermissionError("controller lease unavailable")
+            self.require(conn, lease, ready=True)
+            if conn.execute(
+                "SELECT 1 FROM resource_group_control "
+                "WHERE run_id=? AND (stop_requested OR closed)",
+                (run_id,),
+            ).fetchone():
+                raise PermissionError("group unavailable")
+            key = secrets.token_hex(16)
+            conn.execute(
+                "INSERT INTO kernel_effects VALUES(?,?,?,?)", (key, run_id, lease.epoch, kind)
+            )
+
+        def complete() -> None:
+            """A late receipt may resolve only the operation issued by its original epoch."""
+            with self.transaction() as conn:
+                conn.execute(
+                    "DELETE FROM kernel_effects WHERE effect_id=? AND run_id=? AND epoch=?",
+                    (key, run_id, lease.epoch),
+                )
+
+        return complete
+
+    def unresolved(self, lease: Lease) -> tuple[str, ...]:
+        """A replacement must wait for outstanding work, even if its issuer has expired."""
+        with self.transaction(write=False) as conn:
+            self.require(conn, lease)
+            return tuple(
+                row["kind"]
+                for row in conn.execute(
+                    "SELECT kind FROM kernel_effects WHERE run_id=? ORDER BY rowid", (lease.run_id,)
+                )
+            )
+
+
+def _noop() -> None:
+    """Unmanaged calls have no durable reservation to release."""
+
+
+@contextmanager
+def guarded_effect(control: ControlLeases | None, run_id: str | None, kind: str) -> Iterator[None]:
+    """Keep a reservation on exceptional exit until the outcome can be reconciled."""
+    complete = control.begin_effect(run_id, kind) if control and run_id else _noop
+    yield
+    complete()

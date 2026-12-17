@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from workflow_controller.config.settings import LoopConfig, SessionConfig
 from workflow_controller.core.command_store import Command, CommandStore
+from workflow_controller.core.control_leases import guarded_effect
 from workflow_controller.core.process_manager import ProcessManager
 from workflow_controller.core.resource_groups import ActivationReceipt
 from workflow_controller.core.workflow_store import SQLiteWorkflowStore, WorkflowStore
@@ -51,6 +52,7 @@ from workflow_controller.plugin.run_driver import (
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
 
+    from workflow_controller.core.control_leases import ControlLeases
     from workflow_controller.core.orchestrator import Orchestrator
     from workflow_controller.core.runs import RunStore
     from workflow_controller.core.session_run_affiliation import SessionRunAffiliationService
@@ -116,6 +118,7 @@ class RunHost:
         run_root: Callable[[str], Path],
         bus: EventBus,
     ) -> None:
+        self.control: ControlLeases | None = None
         self._orch = orchestrator
         self._run_store = run_store
         self.workflows: WorkflowStore = SQLiteWorkflowStore(run_store)
@@ -231,10 +234,16 @@ class RunHost:
             return {"exists": True, "error": f"字段 {field_name} 非标量"}
         return {"exists": True, "value": raw if isinstance(raw, str) else json.dumps(raw)}
 
+    def _require_controller(self, run_id: str) -> None:
+        """Reject orphaned or stale commands before consuming an idempotency key."""
+        if self.control is not None and not self.control.admission_open(run_id):
+            raise PermissionError("group unavailable")
+
     async def session_command(
         self, run_id: str, key: str, spec: SessionSpec, role: str, context: str | None
     ) -> Command:
         """在激活调用前领取命令；重试只查结果，通知由调度者投递。"""
+        self._require_controller(run_id)
         self._reject_reserved_overrides(spec)
         commands = CommandStore(self._run_store.db_path)
         payload = asdict(spec)
@@ -346,6 +355,7 @@ class RunHost:
         self, run_id: str, key: str, action: StartProcess, bindings: dict[str, str]
     ) -> None:
         """命令先领取再创建进程，已知退出只补回执。"""
+        self._require_controller(run_id)
         commands = CommandStore(self._run_store.db_path)
         cmd, _ = await asyncio.to_thread(
             commands.accept_once, run_id, key, asdict(action), "process"
@@ -596,10 +606,11 @@ class RunHost:
             # 溯源元数据随出生参数入 pool（事后直改的替代通道）
             birth_kwargs["plugin_metadata"] = dict(spec.plugin_metadata)
         try:
-            session = await self._orch.start_session_with_config(
-                self._build_config(run_id, spec, role),
-                **birth_kwargs,
-            )
+            with guarded_effect(self.control, run_id, "start"):
+                session = await self._orch.start_session_with_config(
+                    self._build_config(run_id, spec, role),
+                    **birth_kwargs,
+                )
         except Exception as e:
             return SessionActivated(
                 session_id=spec.name, context=context, ok=False, error=f"{type(e).__name__}: {e}"
@@ -639,7 +650,8 @@ class RunHost:
                 )
                 if not self._orch.is_resumable(session_id):
                     raise ValueError(f"session {session_id} 无可续的持久记录")
-            await self._apply_restart_policy(session_id, policy, spec_override)
+            with guarded_effect(self.control, run_id, "restart"):
+                await self._apply_restart_policy(session_id, policy, spec_override)
             if context_override is not None:
                 # 同 Start 路口径：行 + 缓存同写（RestartSession 的换代 context）
                 await self._affiliation.set_context(session_id, context_override)
@@ -725,14 +737,18 @@ class RunHost:
         stream: bool,
     ) -> None:
         """受监督 spawn 任务体：exec 落定即入注册表，输出采集转独立任务。"""
-        capture = await self._automation_capture(run_id, cmd, cwd, context)
+        capture = None
         try:
+            self._require_controller(run_id)
+            capture = await self._automation_capture(run_id, cmd, cwd, context)
+            self._require_controller(run_id)
             if cwd:
                 # run 工作目录是 agent 产物的家：首次使用即建（含 parents），
                 # bash 与后续成员不因目录缺席而失败
                 Path(cwd).mkdir(parents=True, exist_ok=True)
             merged_env = dict(os.environ)
             merged_env.update(env or {})
+            done = self.control.begin_effect(run_id, "process") if self.control else None
             proc = await asyncio.create_subprocess_exec(
                 "bash",
                 "-c",
@@ -752,6 +768,18 @@ class RunHost:
             self._collect_output(run_id, proc_id, entry, stream, capture),
             name=f"run-proc-out:{run_id}:{proc_id}",
         )
+        if done is not None:
+
+            def on_exit(task: asyncio.Task[None]) -> None:
+                """Keep failed or unconfirmed process outcomes quarantined."""
+                if (
+                    not task.cancelled()
+                    and task.exception() is None
+                    and proc.returncode is not None
+                ):
+                    done()
+
+            entry.output_task.add_done_callback(on_exit)
         if self.process_manager.settle(proc_id):
             await self._terminate(run_id, [(proc_id, entry)])
 

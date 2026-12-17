@@ -151,6 +151,7 @@ if TYPE_CHECKING:
     from concurrent.futures import Future, ThreadPoolExecutor
     from pathlib import Path
 
+    from workflow_controller.core.control_leases import ControlLeases
     from workflow_controller.core.orchestrator import Orchestrator, SessionFacts
     from workflow_controller.core.run_export import RunExportService
     from workflow_controller.core.runs import RunRecord, RunStore, SessionRunAffiliationRecord
@@ -585,6 +586,18 @@ class RunCoordinator:
     _drain_controls = staticmethod(_rc_helpers.drain_controls)
     _settle_op_reply = staticmethod(_rc_helpers.settle_op_reply)
     _drain_rollback_receipts = staticmethod(_rc_helpers.drain_rollback_receipts)
+
+    def bind_control(self, service: ControlLeases) -> None:
+        """Install a trusted control service on every write path before admission."""
+        if service.db_path.resolve() != self._run_store.db_path.resolve():
+            raise ValueError("wrong resource database")
+        self.groups.bind_leases(service)
+        self._host.control = service
+        self._orch.control = service
+        for session in self._orch.pool.list_sessions():
+            session.control = service
+        for tree in self._workspace_trees.values():
+            tree.integration.control = service
 
     def runs_data_root(self) -> Path:
         """项目级 run 数据根（各 run 根的父级）。"""
@@ -1609,6 +1622,8 @@ class RunCoordinator:
 
     async def _dispatch(self, rt: RunRuntime, action: RunAction) -> None:
         """动作 → 执行面；Start 类派发即返回，回执经通知回投。"""
+        if self.groups.leases is not None and not self.groups.leases.admission_open(rt.run_id):
+            return
         key = rt.command_keys.pop(id(action), None)
         if key and isinstance(action, StartProcess):
             await self._host.process_command(rt.run_id, key, action, rt.process_commands)
@@ -1692,6 +1707,7 @@ class RunCoordinator:
                 CheckpointStore(self._run_store.db_path),
                 drain_background_writers=self._workspace_drain_hook,
             )
+            tree.integration.control = self.groups.leases
             await tree.initialize()
             if self._runtimes.get(rt.run_id) is not rt:
                 # 建树期间运行时已被替换或退出（查询面触发时可能）：树无人清理，不登记

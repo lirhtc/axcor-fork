@@ -38,6 +38,7 @@ from workflow_controller.core.context_reader import (
     snapshot_main_source,
     snapshot_source,
 )
+from workflow_controller.core.control_leases import guarded_effect
 from workflow_controller.core.file_changes import FileChangeRegistry, is_mutating_tool
 from workflow_controller.core.loop import SingleLoopEngine
 from workflow_controller.core.orchestrator_helpers import (
@@ -130,6 +131,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
     from workflow_controller.core.auth_rotator import AuthProvider, AuthRotator
+    from workflow_controller.core.control_leases import ControlLeases
     from workflow_controller.core.evaluator import Evaluator
     from workflow_controller.driver.protocol import Driver, SubscriptionBinding
     from workflow_controller.session.session import Session
@@ -195,6 +197,7 @@ class Orchestrator:
         # boot 时 resolve 定格，运行期 cwd 变化不重锚。
         self._default_project_dir = _project_dir
         self._init_event_plane(_project_dir)
+        self.control: ControlLeases | None = None
         self._init_runtime_slots()
         self._init_plane_integrations()
         self._file_change_contexts: dict[tuple[str, str], FileChangeContext] = {}
@@ -443,8 +446,14 @@ class Orchestrator:
             self._reviewer = None
         await self._maybe_start_reviewer()
 
+    def _require_session_control(self, run_id: str | None) -> None:
+        """Check the host credential before preparing a managed session."""
+        if run_id and self.control is not None and not self.control.admission_open(run_id):
+            raise ValueError("session admission unavailable")
+
     async def start_session(self, session_name: str) -> Session:
         config = self._get_session_config(session_name)
+        self._require_session_control(config.run_id)
         session = await self.pool.create(config)
         try:
             await self._activate_session(session)
@@ -499,6 +508,7 @@ class Orchestrator:
         initial_prompt 原样、不改写传入对象——精确 prompt 入口（程序化
         交接）用，跳过插件 prefix 聚合。
         """
+        self._require_session_control(config.run_id)
         if compose_prompt:
             config.initial_prompt = compose_initial_prompt(self.plugins, config)
         session = await self.pool.create(config, plugin_metadata=plugin_metadata)
@@ -543,6 +553,7 @@ class Orchestrator:
         ``{{ iteration }}`` matches the LLM's self-perceived progress). Used by
         traceback replay; ``None`` leaves the default 0.
         """
+        self._require_session_control(config.run_id)
         config.initial_prompt = compose_initial_prompt(self.plugins, config)
         # plugin_metadata 在入 pool 前设好，避免读端看到空 metadata。
         session = await self.pool.create(config, plugin_metadata=plugin_metadata)
@@ -1343,10 +1354,12 @@ class Orchestrator:
         """
         # Materialize configuration defaults before the runtime starts so
         # global provider/reviewer changes cannot affect this session later.
+        self._require_session_control(session.config.run_id)
         staged = await self._stage_session_activation(session, fresh=fresh)
 
         # Runtime preparation may spawn a process and must not hold the global lock.
-        await session.prepare_execution(staged.driver, staged.binding, staged.config)
+        with guarded_effect(self.control, session.config.run_id, "prepare"):
+            await session.prepare_execution(staged.driver, staged.binding, staged.config)
 
         async with self._runtime_lock:
             started = await self._start_staged_session(
@@ -1378,6 +1391,7 @@ class Orchestrator:
         # Set up session
         if self.auth_rotator is not None:
             session.set_auth_rotator(self.auth_rotator)
+        session.control = self.control
         session.set_driver_hooks(self.make_driver_hooks(session.id))
         session.set_provider_change_callback(
             lambda provider_index, model: self._persist_session_provider(
@@ -1423,6 +1437,7 @@ class Orchestrator:
         evaluator = self._resolve_evaluator(session.config)
         loop.configure_for_session(session, evaluator)
         await loop.take_over(session)
+        self._require_session_control(session.config.run_id)
         self._register_session_runtime(session, loop)
         # 显式归属锁内落账：激活成功才记账，且不给「已运行不在记录」留窗口
         if session.config.run_id is not None and self._post_attach_hook is not None:

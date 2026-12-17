@@ -27,12 +27,14 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from workflow_controller.config.settings import SessionConfig
+from workflow_controller.core.control_leases import guarded_effect
 from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 
     from workflow_controller.core.auth_rotator import AuthRotator
+    from workflow_controller.core.control_leases import ControlLeases
     from workflow_controller.core.loop import LoopStatus
     from workflow_controller.driver.hooks import DriverHooks
     from workflow_controller.driver.protocol import Driver, SubscriptionBinding
@@ -122,6 +124,7 @@ class Session:
         # Set by Orchestrator at construction. None → spawn inherits os.environ unchanged
         # (legacy behavior). When set, build_env strips/adds ANTHROPIC_API_KEY by mode.
         self._auth_rotator: AuthRotator | None = None
+        self.control: ControlLeases | None = None
 
         # In-process driver hooks (PreToolUse/Stop → reviewer). Used by SDK/
         # opencode drivers; CLI driver ignores it (uses the HTTP hook server).
@@ -286,7 +289,8 @@ class Session:
             self._resume_next = False
             self._driver = driver
             driver_error = ""
-            async for event in driver.query(
+            async for event in self._driver_events(
+                driver,
                 prompt,
                 iteration=iteration,
                 session_id=self.id,
@@ -620,3 +624,11 @@ class Session:
             event_type=EventType.ITERATION_END,
             data={"reason": "internal_error"},
         )
+
+    async def _driver_events(
+        self, driver: Driver, prompt: str, **options: Any
+    ) -> AsyncIterator[Event]:
+        """Revalidate at the actual query, including standalone turn execution."""
+        with guarded_effect(self.control, self.run_id, "query"):
+            async for event in driver.query(prompt, **options):
+                yield event

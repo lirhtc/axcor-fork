@@ -46,6 +46,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
+from workflow_controller.core.control_leases import guarded_effect
 from workflow_controller.core.workspace.oplog import CommitFacts, operation_marker
 from workflow_controller.core.workspace.repository import (
     ROOT_INTEGRATION_REF,
@@ -59,6 +60,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
     from pathlib import Path
 
+    from workflow_controller.core.control_leases import ControlLeases
     from workflow_controller.core.workspace.repository import WorkspaceRepository
 
 # 新式三方合并写法要求的最低 git 版本
@@ -139,6 +141,7 @@ class IntegrationCoordinator:
         conflict_policy: ConflictPolicy = ConflictPolicy.GIT_MERGE,
     ) -> None:
         """绑定私有仓与冲突档位；git 版本核验延后到首次 git 调用前（见 require_git_version）。"""
+        self.control: ControlLeases | None = None
         self._repository = repository
         self._conflict_policy = conflict_policy
         self._git_version_verified = False
@@ -213,10 +216,14 @@ class IntegrationCoordinator:
         if before_publish is not None:
             await before_publish()
         if candidate.candidate_head != candidate.expected_head:
-            await self._compare_and_swap(parent_target, candidate)
-            await self.finish_checkout(
-                parent_target, candidate.expected_head, candidate.candidate_head, merge_pathspecs
-            )
+            with guarded_effect(self.control, self._repository.tree_id, "publish"):
+                await self._compare_and_swap(parent_target, candidate)
+                await self.finish_checkout(
+                    parent_target,
+                    candidate.expected_head,
+                    candidate.candidate_head,
+                    merge_pathspecs,
+                )
         return IntegrationSuccess(candidate.candidate_head, candidate.integrated_paths)
 
     async def prepare_merge(
@@ -417,13 +424,16 @@ class IntegrationCoordinator:
         await self._verify_checkout(target, old, specs)
         if old == new:
             return
-        await self._compare_and_swap(target, MergeCandidate(old, new, ()))
-        await self.advance_root_checkout(root_checkout, new)
-        await self._verify_checkout(target, new, specs)
+        with guarded_effect(self.control, self._repository.tree_id, "retract"):
+            await self._compare_and_swap(target, MergeCandidate(old, new, ()))
+            await self.advance_root_checkout(root_checkout, new)
+            await self._verify_checkout(target, new, specs)
 
     async def advance_root_checkout(self, root_checkout: Path, new_head: str) -> None:
         """同步已切换的公共头，双树检出遇到并发文件改动时拒绝覆盖。"""
         target = WorkspaceTarget(path=root_checkout, separated_env=True)
+        if self.control is not None and not self.control.admission_open(self._repository.tree_id):
+            raise PermissionError("workspace admission unavailable")
         if await self._repository.resolve_ref(ROOT_INTEGRATION_REF) != new_head:
             raise IntegrationCoordinatorError("检出前公共头已变化")
         index = (await self._run_target_git(target, ["write-tree"])).strip()
@@ -454,12 +464,13 @@ class IntegrationCoordinator:
         restriction = [".", *exclude_pathspecs]
         if target.separated_env:
             restriction = [".", *_ROOT_RESERVED_EXCLUDES, *exclude_pathspecs]
-        await self._run_target_git(target, ["add", "-A", "--force", "--", *restriction])
-        staged = await self._run_target_git(
-            target, ["diff", "--cached", "--name-only", "--ignore-submodules=none", "-z"]
-        )
-        if staged:
-            await self._run_target_git(target, ["commit", "--quiet", "--message", message])
+        with guarded_effect(self.control, self._repository.tree_id, "commit"):
+            await self._run_target_git(target, ["add", "-A", "--force", "--", *restriction])
+            staged = await self._run_target_git(
+                target, ["diff", "--cached", "--name-only", "--ignore-submodules=none", "-z"]
+            )
+            if staged:
+                await self._run_target_git(target, ["commit", "--quiet", "--message", message])
         return (await self._run_target_git(target, ["rev-parse", "HEAD"])).strip()
 
     async def release_worktree(self, workspace_path: Path) -> None:
@@ -552,6 +563,8 @@ class IntegrationCoordinator:
         self, target: WorkspaceTarget, old: str, new: str, pathspecs: Sequence[str]
     ) -> None:
         """切换后或重启时同步文件，未知索引或脏文件不能强制重置。"""
+        if self.control is not None and not self.control.admission_open(self._repository.tree_id):
+            raise PermissionError("workspace admission unavailable")
         head = (await self._run_target_git(target, ["rev-parse", "HEAD"])).strip()
         if head != new:
             raise IntegrationCoordinatorError("父引用已变化，停止检出")
@@ -561,7 +574,8 @@ class IntegrationCoordinator:
             old_tree = (await self._run_repo_git(["rev-parse", f"{old}^{{tree}}"])).strip()
             if index != old_tree:
                 raise IntegrationCoordinatorError("索引既非旧树也非新树，停止检出")
-            await self._run_target_git(target, ["read-tree", "-u", "-m", old, new])
+            with guarded_effect(self.control, self._repository.tree_id, "checkout"):
+                await self._run_target_git(target, ["read-tree", "-u", "-m", old, new])
         await self._verify_checkout(target, new, pathspecs)
 
     async def _run_repo_git(
