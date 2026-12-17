@@ -263,7 +263,8 @@ async def test_cancel_during_recovery_waits_for_cleanup(tmp_path, monkeypatch):
         assert stopped.is_set()
 
 
-async def test_start_failure_preserves_terminal_sessions_on_retry(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stage", ["start", "affiliation", "recovery", "api", "shutdown"])
+async def test_start_failure_preserves_terminal_sessions_on_retry(tmp_path, monkeypatch, stage):
     """启动中断不能把历史终态变成可恢复的暂停，也不能阻止容器收尾。"""
     monkeypatch.chdir(tmp_path)
     config = AppConfig(
@@ -295,12 +296,23 @@ async def test_start_failure_preserves_terminal_sessions_on_retry(tmp_path, monk
 
     before = history()
     path = tmp_path / "config.yaml"
-    with monkeypatch.context() as patch:
-        patch.setattr(
-            Orchestrator, "_maybe_start_reviewer", AsyncMock(side_effect=RuntimeError("startup"))
-        )
-        with pytest.raises(RuntimeError, match="startup"):
-            await boot(config, path, settings_dir=tmp_path)
+    if stage == "shutdown":
+        running, _ = await boot(config, path, settings_dir=tmp_path)
+        await running.shutdown()
+    else:
+        from workflow_controller.api import core_api
+
+        with monkeypatch.context() as patch:
+            target, method = {
+                "start": (Orchestrator, "_maybe_start_reviewer"),
+                "affiliation": (SessionRunAffiliationService, "recover_at_boot"),
+                "recovery": (RunCoordinator, "recover_at_boot"),
+                "api": (core_api, "create_core_api"),
+            }[stage]
+            fail = MagicMock if stage == "api" else AsyncMock
+            patch.setattr(target, method, fail(side_effect=RuntimeError("startup")))
+            with pytest.raises(RuntimeError, match="startup"):
+                await boot(config, path, settings_dir=tmp_path)
     assert history() == before
     retry, _ = await boot(config, path, settings_dir=tmp_path)
     try:
@@ -398,3 +410,67 @@ async def test_start_rollback_releases_services_despite_cleanup_errors(
     assert getattr(orch, "_instance_lock_fd") is None
     with (tmp_path / ".workflow-controller" / "controller.lock").open("rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@pytest.mark.parametrize("reason", ["evaluator_complete", "error", "user_pause"])
+async def test_shutdown_after_resume_preserves_result_or_stops_active(
+    tmp_path, monkeypatch, reason
+):
+    """本进程恢复后自然完成、驱动异常和关停时仍活动的会话分别落库。"""
+    from workflow_controller.config.settings import LoopConfig
+    from workflow_controller.session.events import Event, EventType
+
+    monkeypatch.chdir(tmp_path)
+    config = AppConfig(
+        project_dir=str(tmp_path),
+        hook_server=HookServerConfig(enabled=False),
+        reviewer=ReviewerConfig(enabled=False),
+    )
+    path = tmp_path / "config.yaml"
+    host, _ = await boot(config, path, settings_dir=tmp_path)
+    session = await host.pool.create(
+        SessionConfig(
+            name="worker",
+            cwd=str(tmp_path),
+            initial_prompt="work",
+            loop=LoopConfig(evaluator="always_complete", question_detect=False),
+        )
+    )
+    started, exited = asyncio.Event(), asyncio.Event()
+
+    async def query(*args, **kwargs):
+        """保留真实 Session.query 的驱动错误映射。"""
+        try:
+            started.set()
+            if reason == "error":
+                raise ValueError("driver failed")
+            if reason == "user_pause":
+                await asyncio.Future()
+            yield Event.create(
+                session_id=session.id, iteration=1, event_type=EventType.ITERATION_END, data={}
+            )
+        finally:
+            exited.set()
+
+    driver = MagicMock(query=query)
+    driver.prepare_model_and_env.return_value = ("", {})
+    monkeypatch.setattr(session, "_create_driver_for_query", lambda _: driver)
+    try:
+        await host.resume_session(session.id)
+        await asyncio.wait_for(started.wait(), 5)
+        if reason != "user_pause":
+            assert await host.wait_session_done(session.id, wait_timeout=5)
+    finally:
+        await host.shutdown()
+    assert exited.is_set()
+    assert not host.has_running_runtime(session.id)
+    row = host.event_router.get_session_sync(session.id)
+    assert (row["loop_status"], row["stop_reason"]) == ("no", reason)
+    if reason == "user_pause":
+        assert row["state"] == "stopped"
+    retry, _ = await boot(config, path, settings_dir=tmp_path)
+    try:
+        assert retry.is_terminal(session.id) == (reason != "user_pause")
+        assert retry.is_resumable(session.id) == (reason == "user_pause")
+    finally:
+        await retry.shutdown()

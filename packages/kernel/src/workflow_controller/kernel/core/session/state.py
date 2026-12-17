@@ -147,7 +147,7 @@ class SessionControl:
         """终态结局发射器（async (session, kind) -> None）。"""
         self._outcome_emitter = emitter
 
-    async def emit_outcome(self, kind: str) -> None:
+    async def emit_outcome(self: Self, kind: str) -> None:
         """终态路径发射结构化结局；未装发射器时 no-op。"""
         emitter = self._outcome_emitter
         if emitter is not None:

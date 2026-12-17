@@ -20,6 +20,7 @@ import json
 import logging
 from typing import TYPE_CHECKING, Any
 
+from workflow_controller.session.events import COMPLETED_STOP_REASONS, FAILED_STOP_REASONS
 from workflow_controller.session.session import Session, SessionState
 
 if TYPE_CHECKING:
@@ -180,7 +181,22 @@ class SessionPool:
             await session.inject_feedback(feedback)
 
     async def stop_all(self) -> None:
-        await asyncio.gather(*(self.stop(sid) for sid in list(self._sessions)))
+        """关停时保留已完成和已失败的结局，活动会话仍走完整停止。"""
+        await asyncio.gather(*(self._shutdown_one(session) for session in self.list_sessions()))
+
+    async def _shutdown_one(self, session: Session) -> None:
+        """历史记录不重写，本进程运行过的终态按当前结果落库。"""
+        if (
+            session.loop_status == "no"
+            and session.stop_reason in COMPLETED_STOP_REASONS | FAILED_STOP_REASONS
+            and not session.is_query_active
+            and session.driver is None
+        ):
+            # resume 可能只写过 running；驱动错误还可能只更新了内存。
+            if session.generation:
+                await self._persist_session(session)
+            return
+        await self.stop(session.id)
 
     def list_sessions(self) -> list[Session]:
         return list(self._sessions.values())
