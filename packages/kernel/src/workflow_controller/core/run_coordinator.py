@@ -34,7 +34,7 @@ import functools
 import logging
 import shutil
 import threading
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from workflow_controller.core import run_coordinator_helpers as _rc_helpers
 from workflow_controller.core.checkpoints import (
@@ -1378,20 +1378,9 @@ class RunCoordinator:
 
     async def _run_loop(self, rt: RunRuntime) -> None:
         """决策循环体：事件驱动唤醒，无轮询；退出与等待不交叠。"""
-        state = LoopState.BOOTING
-        first = True  # 首轮无通知也 decide（驱动先拿到初始 world）
-        carried: list[ControlNotification] = []  # 暂停分支已消费的终态控制，携带入主路径收尾
         try:
-            # rt 缺席窗口（mint→spawn / 重开 restore→spawn）受理的组控只落账面：拉起即回灌；
-            # 期间组控直写已同步过（pause_synced），回灌让位不覆盖
             await self._resync_pause_from_ledger(rt)
-            while state is not LoopState.EXITED and not rt.poisoned:
-                # 失败收尾已落账（含异常被吞的路径），不再推进
-                state, first, carried, finished = await self._step_run_loop(
-                    rt, state, first, carried
-                )
-                if finished:
-                    return
+            await self._application.consume(rt, self._step_run_loop, self._admission.defer)
         except _DriverError:
             pass  # 账面已收口
         except Exception as e:
@@ -1567,7 +1556,7 @@ class RunCoordinator:
         """一轮决策：先组装 world 快照，再调驱动 decide。"""
         rt.rounds += 1
         world = await self._world(rt)
-        return cast("list[RunAction]", await self._call_driver(rt, "decide", world, notes))
+        return await self._application.decide(rt, notes, world, self._call_driver)
 
     async def _world(self, rt: RunRuntime) -> RunWorld:
         """每轮 decide 前即时组装的输入快照，不缓存陈值。"""
@@ -1619,6 +1608,11 @@ class RunCoordinator:
 
     async def _dispatch(self, rt: RunRuntime, action: RunAction) -> None:
         """动作 → 执行面；Start 类派发即返回，回执经通知回投。"""
+        key = rt.command_keys.pop(id(action), None)
+        if key and isinstance(action, StartSession):
+            rt.amt_injected = False
+            self._host.dispatch_member(rt.run_id, key, action, self._application.decisions)
+            return
         if await self._dispatch_session_action(rt, action):
             return
         if await self._dispatch_process_action(rt, action):

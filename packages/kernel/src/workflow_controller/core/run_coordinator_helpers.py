@@ -163,6 +163,8 @@ class RunRuntime:
     format: str
     driver: RunDriver
     max_parallel: int | None = None  # 准入上限（None = 不限）
+    durable: bool = False
+    command_keys: dict[int, str] = field(default_factory=dict)
     wake: asyncio.Event = field(
         default_factory=asyncio.Event
     )  # 通知入队即 set；挂起等待复用同一事件

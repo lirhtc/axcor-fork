@@ -44,6 +44,7 @@ from workflow_controller.plugin.run_driver import (
     RunNotification,
     SessionActivated,
     SessionSpec,
+    StartSession,
 )
 
 if TYPE_CHECKING:
@@ -52,6 +53,7 @@ if TYPE_CHECKING:
     from workflow_controller.core.orchestrator import Orchestrator
     from workflow_controller.core.runs import RunStore
     from workflow_controller.core.session_run_affiliation import SessionRunAffiliationService
+    from workflow_controller.core.workflow_decisions import DecisionStore
     from workflow_controller.event.event_bus import EventBus
 
 logger = logging.getLogger(__name__)
@@ -251,6 +253,32 @@ class RunHost:
         if saved is None:
             raise RuntimeError("command disappeared")
         return saved
+
+    def dispatch_member(
+        self, run_id: str, key: str, action: StartSession, decisions: DecisionStore
+    ) -> None:
+        """命令仍然走原受监督任务和准入回执。"""
+        receipt = ActivationReceipt(
+            functools.partial(self._notifier, run_id), action.spec.name, action.context
+        )
+
+        async def execute() -> None:
+            """收到持久化结果才确认派发；未知结果保留。"""
+            try:
+                cmd = await self.session_command(
+                    run_id, key, action.spec, action.role, action.context
+                )
+                if cmd.result is None:
+                    raise RuntimeError("unknown session command: " + key)
+                receipt.settle(SessionActivated(**cmd.result))
+                await asyncio.to_thread(decisions.acknowledge, run_id, key)
+            except Exception as exc:
+                receipt.settle(SessionActivated(action.spec.name, action.context, False, str(exc)))
+
+        task = asyncio.create_task(execute(), name=f"run-session:{run_id}:{action.spec.name}")
+        self._supervised.setdefault(run_id, set()).add(task)
+        task.add_done_callback(receipt.on_done)
+        task.add_done_callback(functools.partial(self._drop_task, self._supervised, run_id))
 
     def start_run_session(
         self, run_id: str, spec: SessionSpec, role: str, context: str | None

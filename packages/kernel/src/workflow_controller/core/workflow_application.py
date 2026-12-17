@@ -16,13 +16,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
+from workflow_controller.core.run_coordinator_helpers import LoopState
 from workflow_controller.core.runs import RunStatus
-from workflow_controller.plugin.run_driver import RunOccupiedError
+from workflow_controller.core.workflow_decisions import DecisionStore
+from workflow_controller.plugin.run_driver import RunOccupiedError, StartSession
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -38,9 +41,41 @@ class WorkflowController:
     def __init__(
         self, store: RunStore, factories: Mapping[str, RunDriverFactory], spawn: Callable[..., Any]
     ) -> None:
+        self.decisions = DecisionStore(store.db_path)
         self.store = store
         self.formats = MappingProxyType(dict(factories))
         self.spawn = spawn
+
+    async def consume(self, rt: Any, step: Callable, defer: Callable) -> None:
+        """一个运行由同一任务依次消费控制、操作和成员通知。"""
+        rt.durable = (
+            await asyncio.to_thread(self.decisions.bind, rt.run_id, "legacy") == "application"
+        )
+        if rt.durable:
+            for key, action in await asyncio.to_thread(self.decisions.pending, rt.run_id):
+                rt.command_keys[id(action)] = key
+                defer(rt, action)
+        first = True
+        carried = []
+        state = LoopState.BOOTING
+        while state is not LoopState.EXITED and not rt.poisoned:
+            state, first, carried, finished = await step(rt, state, first, carried)
+            if finished:
+                return
+
+    async def decide(self, rt: Any, notes: list, world: Any, call: Callable) -> list:
+        """旧驱动仍由原有界线程池同步决定。"""
+        actions = await call(rt, "decide", world, notes)
+        if rt.durable and not rt.terminal_accepted:
+            starts = [action for action in actions if isinstance(action, StartSession)]
+            if starts or notes:
+                snapshot = await call(rt, "snapshot")
+                keys = await asyncio.to_thread(
+                    self.decisions.commit, rt.run_id, snapshot, len(notes), starts
+                )
+                for action, key in zip(starts, keys, strict=True):
+                    rt.command_keys[id(action)] = key
+        return actions
 
     async def start(
         self, config: RunConfig, program_path: Path | str, freeze: Callable[[str, Path], Path]
@@ -49,6 +84,8 @@ class WorkflowController:
         run, fmt, driver = await prepare_workflow_run(
             self.store, self.formats, freeze, config, program_path
         )
+        path = "application" if fmt == "fake@1" else "legacy"
+        await asyncio.to_thread(self.decisions.bind, run.run_id, path)
         self.spawn(run.run_id, fmt, driver, max_parallel=config.max_parallel)
         return await self.store.get(run.run_id)
 
