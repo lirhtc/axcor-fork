@@ -58,3 +58,31 @@ async def test_activation_and_explicit_attachment_share_lock(tmp_path, monkeypat
         assert order == [("attach", True, True), ("receipt", True, True)]
         await host.stop_session(session.id)
         assert not host.has_running_runtime(session.id)
+
+
+async def test_stop_invalidates_resume_preparation(tmp_path, monkeypatch):
+    """恢复在准备驱动时被停止，不能在停止之后拉起旧请求。"""
+    host = Orchestrator(
+        AppConfig(project_dir=str(tmp_path), reviewer=ReviewerConfig(enabled=False))
+    )
+    session = await host.pool.create(SessionConfig(name="worker", cwd=str(tmp_path)))
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def prepare(*_):
+        """暂停在注册锁外。"""
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(session, "prepare_execution", prepare)
+    monkeypatch.setattr(host, "_new_loop", lambda _: BlockingLoop())
+    async with asyncio.timeout(5):
+        resume = asyncio.create_task(host.resume_session(session.id))
+        await entered.wait()
+        await host.stop_session(session.id)
+        release.set()
+        await resume
+        assert session.stop_requested and session.loop_status == "no"
+        assert not host.has_running_runtime(session.id)
+        await host.resume_session(session.id)
+        assert host.has_running_runtime(session.id)
+        await host.stop_session(session.id)

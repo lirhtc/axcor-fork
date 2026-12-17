@@ -114,6 +114,7 @@ from workflow_controller.hooks.adapter import HookPayloadAdapter
 from workflow_controller.hooks.hook_config import HookConfigGenerator
 from workflow_controller.hooks.server import HookServer, HookServerStartupError
 from workflow_controller.kernel.bootstrap import create_session_manager
+from workflow_controller.kernel.core.session.runtime import SessionRuntime
 from workflow_controller.plugin.base import IterationGateResult, Plugin, compose_initial_prompt
 from workflow_controller.plugin.file_changes import (
     FileChangeContext,
@@ -186,6 +187,7 @@ class Orchestrator:
     # 使用顺序解耦，mypy 不受方法文本序影响）
     _evaluators: dict[str, Evaluator]
     _evaluator_locks: dict[str, asyncio.Lock]
+    _runtime: SessionRuntime[SingleLoopEngine]
     _loops: dict[str, SingleLoopEngine]
     _loop_tasks: dict[str, asyncio.Task[None]]
     _restarting_sessions: set[str]
@@ -367,32 +369,15 @@ class Orchestrator:
 
     async def deactivate_session(self, session: Session, *, pause: bool = True) -> bool:
         """停排空绑定到指定 session 的运行时（session 控制面的公开原语）。"""
-        loop = self._loops.get(session.id)
-        if loop is not None:
-            if pause and loop.is_current(session):
+
+        async def pause_current(loop: SingleLoopEngine) -> None:
+            """只暂停仍绑定这个会话的循环。"""
+            if loop.is_current(session):
                 await loop.pause_current()
-            loop.request_stop()
-            # 等待 runtime task 真正退出：request_stop 只是发信号 + cancel，
-            # run() 收尾是异步的。不 await 会导致紧接着的 resume 在
-            # _activate_session 里读到旧 task 还没 done 而 return，
-            # resume 静默失败。超时回退防止 task 卡死（如子进程 D-state）。
-            task = self._loop_tasks.get(session.id)
-            if task is not None and task is not asyncio.current_task() and not task.done():
-                try:
-                    await asyncio.wait_for(asyncio.shield(task), timeout=SESSION_DRAIN_TIMEOUT_S)
-                except TimeoutError:
-                    # shield 阻止取消向内传播，超时后底层 task 可能仍在运行
-                    # （如子进程 D-state 卡死）；显式告警，避免紧接着的 resume
-                    # 静默失败时无从排查。
-                    logger.warning(
-                        "runtime task for session %s did not finish within "
-                        "%ss; a subsequent resume may still race with it",
-                        session.id,
-                        SESSION_DRAIN_TIMEOUT_S,
-                    )
-                    return False
-            logger.info("Deactivated runtime for session %s", session.id)
-        return True
+
+        return await self._runtime.drain(
+            session.id, SESSION_DRAIN_TIMEOUT_S, pause=pause_current if pause else None
+        )
 
     async def start(self) -> None:
         # 同目录单实例守卫：flock 排他锁，进程退出（含 SIGKILL）时自动释放
@@ -902,10 +887,16 @@ class Orchestrator:
         session = self.pool.get(session_id)
         if session is None:
             return
-        await session.stop(reason=reason)
-        if persist_stopped_state:
-            await self.pool.persist(session)
-        await self.deactivate_session(session, pause=False)
+
+        async def stop() -> None:
+            """交接时保留由调用方写最终状态的路径。"""
+            await session.stop(reason=reason)
+            if persist_stopped_state:
+                await self.pool.persist(session)
+
+        await self._runtime.halt(
+            session, stop, lambda: self.deactivate_session(session, pause=False)
+        )
 
     def get_session_facts(self, session_id: str) -> SessionFacts | None:
         """成员运行事实只读原语：run 平面（world 成员表/终态谓词）经此读
@@ -925,8 +916,7 @@ class Orchestrator:
 
     def has_running_runtime(self, session_id: str) -> bool:
         """运行中的 runtime task 是否仍绑定该会话（含排空超时后未退出的卡死 task）。"""
-        task = self._loop_tasks.get(session_id)
-        return task is not None and not task.done()
+        return self._runtime.running(session_id)
 
     def is_terminal(self, session_id: str) -> bool:
         """终态谓词：loop 落 no 且非用户暂停（暂停是可恢复断点，不是终态）；
@@ -1000,10 +990,11 @@ class Orchestrator:
 
     async def pause_session(self, session_id: str) -> bool:
         session = self.pool.get(session_id)
-        if session:
-            await self.pool.pause(session_id)
-            return await self.deactivate_session(session)
-        return True
+        if session is None:
+            return True
+        return await self._runtime.halt(
+            session, lambda: self.pool.pause(session_id), lambda: self.deactivate_session(session)
+        )
 
     async def play_session(self, session_id: str) -> None:
         session = self.pool.get(session_id)
@@ -1322,26 +1313,12 @@ class Orchestrator:
             on_query_start=self._subagents.clear_session,
         )
 
-    async def _run_session_runtime(
-        self,
-        session_id: str,
-        loop: SingleLoopEngine,
-    ) -> None:
-        reviewer: ReviewerService | None = None
-        try:
-            await loop.run()
-        finally:
-            await self._close_file_change_contexts(session_id)
-            async with self._runtime_lock:
-                if self._loops.get(session_id) is loop:
-                    self._loops.pop(session_id, None)
-                task = self._loop_tasks.get(session_id)
-                if task is asyncio.current_task():
-                    self._loop_tasks.pop(session_id, None)
-                self._single_loop = next(iter(self._loops.values()), None)
-                reviewer = self._session_reviewers.pop(session_id, None)
-            if reviewer is not None:
-                await reviewer.stop()
+    async def _release_session_resources(self, session_id: str) -> None:
+        """仅由拥有该次登记的任务或尚未登记的激活失败路径调用。"""
+        self._single_loop = next(iter(self._loops.values()), None)
+        reviewer = self._session_reviewers.pop(session_id, None)
+        if reviewer is not None:
+            await reviewer.stop()
 
     async def _activate_or_discard(self, session: Session) -> Session:
         """激活 session；失败时回执并按未启动路径丢弃后重抛（两条启动入口共用）。"""
@@ -1365,23 +1342,32 @@ class Orchestrator:
         prepare: Callable[[], Awaitable[None]] | None = None,
         fresh: bool = False,
     ) -> None:
-        """Create and start the runtime bound to ``session``.
+        """装配单会话的锁外准备、锁内激活与任务收尾。"""
 
-        Each active session owns its loop task and reviewer service.  The
-        registry lock makes duplicate requests idempotent and permits at most
-        one runtime for each normalized project directory.
-        """
-        # Materialize configuration defaults before the runtime starts so
-        # global provider/reviewer changes cannot affect this session later.
-        staged = await self._stage_session_activation(session, fresh=fresh)
+        async def stage() -> _StagedActivation:
+            """驱动探测可能启动进程，不能占用全局锁。"""
+            staged = await self._stage_session_activation(session, fresh=fresh)
+            await session.prepare_execution(staged.driver, staged.binding, staged.config)
+            return staged
 
-        # Runtime preparation may spawn a process and must not hold the global lock.
-        await session.prepare_execution(staged.driver, staged.binding, staged.config)
+        async def attach(loop: SingleLoopEngine) -> None:
+            """显式归属登记后才能发激活回执。"""
+            self._single_loop = loop
+            if session.config.run_id is not None and self._post_attach_hook is not None:
+                await self._post_attach_hook(session)
+            await self._emit_activation_receipt(session)
 
-        async with self._runtime_lock:
-            started = await self._start_staged_session(
+        started = await self._runtime.activate(
+            session,
+            self._runtime_lock,
+            prepare=stage,
+            install=lambda staged: self._start_staged_session(
                 session, staged, prepare=prepare, fresh=fresh
-            )
+            ),
+            attach=attach,
+            close=lambda: self._close_file_change_contexts(session.id),
+            release=lambda: self._release_session_resources(session.id),
+        )
         if started:
             logger.info("Activated independent runtime for session %s", session.id)
 
@@ -1425,14 +1411,8 @@ class Orchestrator:
         *,
         prepare: Callable[[], Awaitable[None]] | None,
         fresh: bool,
-    ) -> bool:
-        """锁内启动段：复查准备期上下文未变，落快照后拉起 loop 任务并记账。
-
-        返回 False 表示已有在跑的 runtime（并发重复激活），本次未启动。
-        """
-        existing = self._loop_tasks.get(session.id)
-        if existing is not None and not existing.done():
-            return False
+    ) -> SingleLoopEngine:
+        """锁内复查上下文、落快照并接管循环。"""
         if (
             session.config != staged.original_config
             or session.native_session_id != staged.original_native_id
@@ -1448,26 +1428,7 @@ class Orchestrator:
         evaluator = self._resolve_evaluator(session.config)
         loop.configure_for_session(session, evaluator)
         await loop.take_over(session)
-        self._register_session_runtime(session, loop)
-        # 显式归属锁内落账：激活成功才记账，且不给「已运行不在记录」留窗口
-        if session.config.run_id is not None and self._post_attach_hook is not None:
-            await self._post_attach_hook(session)
-        # 激活回执：本次激活运行时就绪且归属已落账的观测点
-        # （并发重复激活不重发；pause 后 play/resume/restart 是重激活，每次都发）
-        await self._emit_activation_receipt(session)
-        return True
-
-    def _register_session_runtime(self, session: Session, loop: SingleLoopEngine) -> None:
-        """拉起 runtime 任务并登记进 loop/任务注册表。"""
-        from workflow_controller.support.tasks import spawn
-
-        task = spawn(
-            self._run_session_runtime(session.id, loop),
-            name=f"workflow-controller-session-{session.id}",
-        )
-        self._loops[session.id] = loop
-        self._loop_tasks[session.id] = task
-        self._single_loop = loop
+        return loop
 
     def _schedule_session_state_event(
         self,
@@ -1649,20 +1610,8 @@ class Orchestrator:
 
     async def _discard_unstarted_session(self, session: Session) -> None:
         """Roll back metadata and partial runtime resources after activation fails."""
-        loop = self._loops.get(session.id)
-        if loop is not None:
-            loop.request_stop()
-        task = self._loop_tasks.get(session.id)
-        if task is not None and task is not asyncio.current_task():
-            with contextlib.suppress(Exception, asyncio.CancelledError):
-                await task
-        self._loops.pop(session.id, None)
-        self._loop_tasks.pop(session.id, None)
-        self._single_loop = next(iter(self._loops.values()), None)
-        reviewer = self._session_reviewers.pop(session.id, None)
-        if reviewer is not None:
-            with contextlib.suppress(Exception):
-                await reviewer.stop()
+        with contextlib.suppress(Exception):
+            await self._release_session_resources(session.id)
         self._overlays.clear_subagent_hint(session.id)
         self._overlays.clear_session_instruction(session.id)
         self.pool.remove(session.id)
@@ -2383,10 +2332,12 @@ class Orchestrator:
         """运行时槽位初始化：评估器/loop 注册表/评审器句柄等（__init__ 专用）。"""
         self._evaluators = {}
         self._evaluator_locks = {}
-        # One engine/task per running session. _single_loop is a transitional
-        # alias for older extensions that only ever observe one runtime.
-        self._loops = {}
-        self._loop_tasks = {}
+        from workflow_controller.support.tasks import spawn
+
+        self._runtime = SessionRuntime(lambda coro, name: spawn(coro, name=name))
+        # 兼容原内部读者，所有调用迁移后删除别名。
+        self._loops = self._runtime.loops
+        self._loop_tasks = self._runtime.tasks
         # session 平面重启窗（stop→重激活）：窗口内终态为瞬态，收尾判定据此短路
         self._restarting_sessions = set()
         self._runtime_lock = asyncio.Lock()

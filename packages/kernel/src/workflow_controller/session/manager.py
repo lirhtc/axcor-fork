@@ -314,14 +314,9 @@ def _apply_entry_fields(session: Session, entry: dict[str, Any], active_seconds:
             session.final_loop_status = LoopStatus(fls)
     session.last_stop_reason = entry.get("last_stop_reason") or "user_stop"
     session.retry_count = entry.get("retry_count") or 0
-    # 崩溃遗留的 running 没有存活 runtime；归一为可恢复断点，
-    # Run 驱动才能按原 native_session_id 续跑，而不会误生新成员。
-    if (entry.get("state") or "").lower() == "running":
-        session.loop_status = "no"
-        session.stop_reason = "user_pause"
-    else:
-        session.loop_status = entry.get("loop_status") or "no"
-        session.stop_reason = entry.get("stop_reason")
+    session.restore_loop(
+        entry.get("state") or "", entry.get("loop_status"), entry.get("stop_reason")
+    )
     session.loop_hold = entry.get("loop_hold")
     session.birth_handoff_doc = entry.get("birth_handoff_doc")
     session.result = entry.get("result")
