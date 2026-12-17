@@ -160,6 +160,7 @@ if TYPE_CHECKING:
         SessionRunAffiliation,
         SessionRunAffiliationService,
     )
+    from workflow_controller.core.workflow_adoption import Adoption
     from workflow_controller.core.workspace.manager import BackgroundDrainHook
     from workflow_controller.core.workspace.scope_tree import ScopeRecord
     from workflow_controller.event.event_bus import EventBus
@@ -551,6 +552,7 @@ class RunCoordinator:
         self.groups = ResourceGroupManager(run_store)
         self.resources = KernelRecovery(run_store)
         self._application = WorkflowController(run_store, self._driver_factories, self._spawn)
+        self._controllers: dict[str, WorkflowController] = {}
         self._group_control = _GroupControlEngine(self)
         self._workflow_controls = WorkflowControls(
             self, self._group_control, lambda: STOP_DRAIN_TIMEOUT_S
@@ -603,6 +605,29 @@ class RunCoordinator:
             session.control = service
         for tree in self._workspace_trees.values():
             tree.integration.control = service
+
+    async def attach_controller(self, run_id: str, actor: str) -> Adoption:
+        """Internal host entry, never exposed through the v1 API."""
+        service = self.groups.leases
+        if service is None or run_id in self._runtimes or self.resources.restoring:
+            raise RuntimeError("controller attachment unavailable")
+        recovered = self.resources.observations.get(run_id)
+        if recovered and recovered.blocked == "workspace recovery unconfirmed":
+            raise RuntimeError("workspace recovery required")
+        replacement = WorkflowController(self._run_store, self._driver_factories, self._spawn)
+        state = await replacement.take_over(
+            run_id,
+            actor,
+            leases=service,
+            workflows=self._workflows,
+            programs=self._programs,
+            groups=self.groups,
+            members=self.list_run_sessions,
+            restore=self._guarded_factory_call,
+        )
+        if not state.blocked:
+            self._controllers[run_id] = replacement
+        return state
 
     def runs_data_root(self) -> Path:
         """项目级 run 数据根（各 run 根的父级）。"""
@@ -1426,7 +1451,8 @@ class RunCoordinator:
         """决策循环体：事件驱动唤醒，无轮询；退出与等待不交叠。"""
         try:
             await self._resync_pause_from_ledger(rt)
-            await self._application.consume(rt, self._step_run_loop, self._admission.defer)
+            app = self._controllers.get(rt.run_id, self._application)
+            await app.consume(rt, self._step_run_loop, self._admission.defer)
         except _DriverError:
             pass  # 账面已收口
         except Exception as e:
@@ -1484,6 +1510,7 @@ class RunCoordinator:
         async with rt.checkpoint_lock:
             if self._runtimes.get(rt.run_id) is rt:
                 self._runtimes.pop(rt.run_id, None)
+                self._controllers.pop(rt.run_id, None)
 
     async def _resync_pause_from_ledger(self, rt: RunRuntime) -> None:
         """拉起时按存储的暂停记录恢复状态（组控已同步过则让位不覆盖）。
@@ -1602,7 +1629,8 @@ class RunCoordinator:
         """一轮决策：先组装 world 快照，再调驱动 decide。"""
         rt.rounds += 1
         world = await self._world(rt)
-        return await self._application.decide(rt, notes, world, self._call_driver)
+        app = self._controllers.get(rt.run_id, self._application)
+        return await app.decide(rt, notes, world, self._call_driver)
 
     async def _world(self, rt: RunRuntime) -> RunWorld:
         """每轮 decide 前即时组装的输入快照，不缓存陈值。"""
@@ -1662,7 +1690,8 @@ class RunCoordinator:
             return
         if key and isinstance(action, StartSession):
             rt.amt_injected = False
-            self._host.dispatch_member(rt.run_id, key, action, self._application.decisions)
+            app = self._controllers.get(rt.run_id, self._application)
+            self._host.dispatch_member(rt.run_id, key, action, app.decisions)
             return
         if await self._dispatch_session_action(rt, action):
             return
@@ -2152,6 +2181,8 @@ class RunCoordinator:
 
     async def _fail_run(self, rt: RunRuntime, code: str, detail: str) -> None:
         """驱动失败收尾：实例中毒弃用 + 成员尽力扫掠 + run 落 failed + run 事件留痕。"""
+        if self.groups.leases is not None and not self.groups.leases.admission_open(rt.run_id):
+            return
         async with rt.checkpoint_lock:
             rt.poisoned = True
         rt.wake.set()  # 异常被吞的路径（如边界快照）下循环也能立即醒来退出

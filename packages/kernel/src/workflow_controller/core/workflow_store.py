@@ -16,16 +16,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from typing import TYPE_CHECKING, Any, Protocol
+
+from workflow_controller.core.workflow_adoption import adopt_workflow
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
+    from workflow_controller.core.control_leases import ControlLeases, Lease
     from workflow_controller.core.runs import RunStore
+    from workflow_controller.core.workflow_adoption import Adoption
 
 
 class WorkflowStore(Protocol):
+    async def adopt(self, service: ControlLeases, lease: Lease) -> Adoption: ...
     async def save(self, run_id: str, blob: Mapping[str, Any], *, history: bool) -> int | None: ...
     async def load(self, run_id: str) -> dict[str, Any] | None: ...
     async def projection(self, run_id: str) -> dict[str, Any] | None: ...
@@ -38,6 +44,12 @@ class SQLiteWorkflowStore:
 
     def __init__(self, store: RunStore) -> None:
         self._store = store
+
+    async def adopt(self, service: ControlLeases, lease: Lease) -> Adoption:
+        """Bind this application store to an authorized successor."""
+        if self._store.db_path.resolve() != service.db_path.resolve():
+            raise ValueError("wrong workflow database")
+        return await asyncio.to_thread(adopt_workflow, service, lease)
 
     async def save(self, run_id: str, blob: Mapping[str, Any], *, history: bool) -> int | None:
         await self._store.save_driver_state(run_id, dict(blob))

@@ -25,6 +25,8 @@ runs 族表住在项目库 events.db。RunStore 是 events.db user_version 阶�
 
 from __future__ import annotations
 
+from workflow_controller.core.workflow_adoption import check_progress
+
 __all__ = [
     "NON_TERMINAL_STATUSES",
     "TERMINAL_STATUSES",
@@ -911,6 +913,8 @@ class RunStore:
                 raise ValueError(f"run {run_id} 终态已是 {current.status}，不许改判为 {status}")
             if current.finished_at is not None:  # 终态已落且与请求相同：本次不写，原样返回
                 return FinishResult(record=current, was_applied=False)
+            if status != RunStatus.STOPPED and current.status != RunStatus.PENDING:
+                check_progress(conn, run_id)
             update = conn.execute(
                 "UPDATE runs SET status = ?, finished_at = ?, error = ?,"
                 " pause_reason = NULL WHERE run_id = ? AND finished_at IS NULL"
@@ -1177,6 +1181,7 @@ class RunStore:
         终态投影只在收尾快照之后落盘，任何后续快照（如重启续跑）使其失效。
         """
         with self._lock, self._connect() as conn:
+            check_progress(conn, run_id)
             conn.execute(
                 "INSERT OR REPLACE INTO run_driver_state (run_id, blob, updated_at)"
                 " VALUES (?, ?, ?)",
@@ -1186,6 +1191,7 @@ class RunStore:
     def _save_driver_projection_locked(self, run_id: str, projection: dict) -> None:
         """同步面：终态投影覆盖写；快照行不存在时 no-op（收尾前必有最终快照）。"""
         with self._lock, self._connect() as conn:
+            check_progress(conn, run_id)
             conn.execute(
                 "UPDATE run_driver_state SET projection = ? WHERE run_id = ?",
                 (json.dumps(projection, default=str), run_id),
@@ -1218,6 +1224,7 @@ class RunStore:
         text = json.dumps(blob, default=str, sort_keys=True)
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
         with self._lock, self._connect() as conn:
+            check_progress(conn, run_id)
             last = conn.execute(
                 "SELECT content_hash FROM run_driver_snapshots WHERE run_id = ?"
                 " ORDER BY seq DESC LIMIT 1",

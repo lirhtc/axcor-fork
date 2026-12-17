@@ -35,8 +35,13 @@ from workflow_controller.plugin.run_driver import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
+    from workflow_controller.core.control_leases import ControlLeases
+    from workflow_controller.core.program_store import ProgramStore
+    from workflow_controller.core.resource_groups import ResourceGroupManager
     from workflow_controller.core.run_coordinator_helpers import RunConfig
     from workflow_controller.core.runs import RunRecord, RunStore
+    from workflow_controller.core.workflow_adoption import Adoption
+    from workflow_controller.core.workflow_store import WorkflowStore
     from workflow_controller.plugin.run_driver import RunDriver, RunDriverFactory
 
 
@@ -57,6 +62,48 @@ class WorkflowController:
         self.store = store
         self.formats = MappingProxyType(dict(factories))
         self.spawn = spawn
+
+    async def take_over(
+        self,
+        run_id: str,
+        actor: str,
+        *,
+        leases: ControlLeases,
+        workflows: WorkflowStore,
+        programs: ProgramStore,
+        groups: ResourceGroupManager,
+        members: Callable,
+        restore: Callable,
+    ) -> Adoption:
+        """Recover an existing run only after the new controller has reconciled its state."""
+        lease = await asyncio.to_thread(leases.claim, run_id, actor)
+        groups.pause_admission(run_id)
+        state = await workflows.adopt(leases, lease)
+        if state.blocked:
+            return state
+        run = await self.store.get(run_id)
+        factory = self.formats.get(run.format)
+        if factory is None:
+            state.blocked = "missing factory"
+            return state
+        try:
+            await asyncio.to_thread(programs.load, run_id)
+            roster = await members(run_id)
+            driver = await restore(run.format, factory.restore, run, state.snapshot, list(roster))
+        except Exception:
+            state.blocked = "program or driver unavailable"
+            return state
+        if await asyncio.to_thread(state.activate):
+            with state.using():
+                groups.open_admission(run_id)
+                self.spawn(
+                    run_id,
+                    run.format,
+                    driver,
+                    max_parallel=run.max_parallel,
+                    session_ids=[item.session_id for item in roster],
+                )
+        return state
 
     async def consume(self, rt: Any, step: Callable, defer: Callable) -> None:
         """一个运行由同一任务依次消费控制、操作和成员通知。"""

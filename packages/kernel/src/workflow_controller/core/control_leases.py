@@ -198,7 +198,9 @@ class ControlLeases:
     @staticmethod
     def _read(conn: sqlite3.Connection, run_id: str) -> sqlite3.Row | None:
         """Read only the host-owned lease table."""
-        return conn.execute("SELECT * FROM kernel_leases WHERE run_id=?", (run_id,)).fetchone()
+        cursor = conn.cursor()
+        cursor.row_factory = sqlite3.Row
+        return cursor.execute("SELECT * FROM kernel_leases WHERE run_id=?", (run_id,)).fetchone()
 
     def begin_effect(self, run_id: str, kind: str) -> Callable[[], None]:
         """Reserve an external call in the same write order as a competing claim."""

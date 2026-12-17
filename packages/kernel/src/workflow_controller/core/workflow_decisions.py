@@ -25,6 +25,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from workflow_controller.config.settings import LoopConfig
+from workflow_controller.core.workflow_adoption import check_progress
 from workflow_controller.plugin.run_driver import SessionSpec, StartProcess, StartSession
 
 if TYPE_CHECKING:
@@ -109,6 +110,7 @@ class DecisionStore:
         """仅在三个写操作一起成功后才能向内核派发。"""
         keys = [uuid.uuid4().hex for _ in starts]
         with self.transaction() as conn:
+            check_progress(conn, run_id)
             if not conn.execute(
                 "UPDATE workflow_decisions SET consumed=consumed+? WHERE run_id=? AND path='application'",
                 (consumed, run_id),
@@ -141,6 +143,7 @@ class DecisionStore:
     def acknowledge(self, run_id: str, key: str) -> None:
         """只移除已持久化结果的本组命令。"""
         with self.transaction() as conn:
+            check_progress(conn, run_id)
             conn.execute(
                 "DELETE FROM workflow_pending WHERE run_id=? AND key=? AND EXISTS("
                 "SELECT 1 FROM kernel_commands WHERE owner=? AND key=? AND state='done')",
