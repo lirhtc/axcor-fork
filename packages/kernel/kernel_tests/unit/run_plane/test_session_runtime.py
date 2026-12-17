@@ -337,3 +337,74 @@ async def test_concurrent_delete_owns_its_drain(tmp_path, monkeypatch, first):
         assert (
             sum(call.args[0].event_type == "session_delete" for call in notify.await_args_list) == 1
         )
+
+
+@pytest.mark.parametrize("operation", ["play_session", "resume_session"])
+@pytest.mark.parametrize("failure", ["assembly", "takeover", "attach"])
+async def test_first_activation_failure_restores_created_session(
+    tmp_path, monkeypatch, operation, failure
+):
+    """首次激活前 loop_status 已是 yes，接管失败后内存与持久状态均回到原值。"""
+    host = Orchestrator(
+        AppConfig(project_dir=str(tmp_path), reviewer=ReviewerConfig(enabled=False))
+    )
+    session = await host.pool.create(SessionConfig(name="worker", cwd=str(tmp_path)))
+    sid = session.id
+    before = host.event_router.get_session_sync(sid)
+    loop = BlockingLoop()
+    error = AsyncMock(side_effect=ValueError(failure))
+    monkeypatch.setattr(host, "_new_loop", lambda _: loop)
+    with monkeypatch.context() as patch:
+        target, method = {
+            "assembly": (host, "_ensure_session_reviewer"),
+            "takeover": (loop, "take_over"),
+            "attach": (host, "_post_attach_hook"),
+        }[failure]
+        patch.setattr(target, method, error)
+        with pytest.raises(ValueError, match=failure):
+            await getattr(host, operation)(sid)
+    assert session.state.value == "idle" and session.loop_status == "yes"
+    assert not session.resume_next and not session.stop_requested
+    assert host.event_router.get_session_sync(sid) == before
+    assert not host._loops and not host._loop_tasks
+    monkeypatch.setattr(host, "_new_loop", lambda _: BlockingLoop())
+    await host.resume_session(sid)
+    assert host.has_running_runtime(sid)
+    await host.stop_session(sid)
+
+
+async def test_failed_fresh_activation_keeps_previous_segment(tmp_path, monkeypatch):
+    """重启装配失败不能丢失原来会话的重试、阶段和模型信息。"""
+    host = Orchestrator(
+        AppConfig(project_dir=str(tmp_path), reviewer=ReviewerConfig(enabled=False))
+    )
+    session = await host.pool.create(SessionConfig(name="worker", cwd=str(tmp_path)))
+    session.native_session_id = "prior"
+    session.retry_count = 3
+    session.retry_scheduled_at = 42
+    session.pending_stage_review = {"check": 1}
+    session.last_worker_text = "work"
+    session.stages_complete = True
+    await host.stop_session(session.id)
+    before = host.event_router.get_session_sync(session.id)
+    from workflow_controller.driver.protocol import SubscriptionBinding
+
+    new_binding = SubscriptionBinding(tmp_path / "subscription")
+    monkeypatch.setattr(
+        host, "_validate_session_provider_bindings", AsyncMock(return_value=new_binding)
+    )
+    monkeypatch.setattr(session, "prepare_execution", AsyncMock())
+
+    async def fail(target):
+        """先确认确实应用了新订阅配置，再中断装配。"""
+        assert target.config.runtime == "codex_cli"
+        assert target.config.codex_subscription_home == str(new_binding.home)
+        raise ValueError("failed")
+
+    monkeypatch.setattr(host, "_ensure_session_reviewer", fail)
+    with pytest.raises(ValueError, match="failed"):
+        await host.restart_session(session.id)
+    assert (session.retry_count, session.retry_scheduled_at) == (3, 42)
+    assert session.native_session_id == "prior" and session.stages_complete
+    assert session.pending_stage_review == {"check": 1} and session.last_worker_text == "work"
+    assert host.event_router.get_session_sync(session.id) == before

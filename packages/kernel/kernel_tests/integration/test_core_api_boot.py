@@ -474,3 +474,68 @@ async def test_shutdown_after_resume_preserves_result_or_stops_active(
         assert retry.is_resumable(session.id) == (reason == "user_pause")
     finally:
         await retry.shutdown()
+
+
+@pytest.mark.parametrize("failure", ["closing", "context", "assembly"])
+@pytest.mark.parametrize("state,reason", [("completed", "evaluator_complete"), ("failed", "error")])
+async def test_rejected_activation_preserves_history(tmp_path, monkeypatch, failure, state, reason):
+    """锁外准备后拒绝激活，不应写回归一为 idle 的历史行。"""
+    host = Orchestrator(
+        AppConfig(
+            project_dir=str(tmp_path),
+            hook_server=HookServerConfig(enabled=False),
+            reviewer=ReviewerConfig(enabled=False),
+        )
+    )
+    await host.event_router.store_session(
+        state,
+        name=state,
+        config_json=SessionConfig(name=state, cwd=str(tmp_path)).model_dump_json(),
+        state=state,
+        loop_status="no",
+        stop_reason=reason,
+        last_stop_reason=reason,
+        created_at="2026-01-01",
+        last_activity="2026-01-02",
+    )
+
+    def history():
+        """独立读连接检查数据库的每一列。"""
+        with closing(sqlite3.connect(host.event_router.db_path)) as conn:
+            return conn.execute("SELECT * FROM sessions").fetchall()
+
+    before = history()
+    await host.start()
+    session = host.pool.get(state)
+    persist = AsyncMock(wraps=host.pool._persist_session)
+    monkeypatch.setattr(host.pool, "_persist_session", persist)
+
+    async def prepare(*args):
+        """在准备和提交之间使执行上下文失效或开始关停。"""
+        if failure == "closing":
+            await host._runtime.shutdown(host._runtime_lock, 1)
+        elif failure == "context":
+            session.native_session_id = "changed"
+
+    monkeypatch.setattr(session, "prepare_execution", prepare)
+    monkeypatch.setattr(
+        host, "_ensure_session_reviewer", AsyncMock(side_effect=RuntimeError("assembly"))
+    )
+    try:
+        if failure == "closing":
+            await host.resume_session(state)
+        elif failure == "assembly":
+            with pytest.raises(RuntimeError, match="assembly"):
+                await host.resume_session(state)
+        else:
+            with pytest.raises(ValueError, match="context changed"):
+                await host.resume_session(state)
+            assert session.native_session_id == "changed"
+        assert not host.has_running_runtime(state)
+    finally:
+        await host.shutdown()
+    assert history() == before
+    if failure != "assembly":
+        persist.assert_not_awaited()
+        assert session.generation == 0
+    assert not session.activated

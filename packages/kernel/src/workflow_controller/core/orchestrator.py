@@ -1355,10 +1355,21 @@ class Orchestrator:
     ) -> None:
         """装配单会话的锁外准备、锁内激活与任务收尾。"""
 
+        history: dict[str, Any] | None = None
+
         async def stage() -> _StagedActivation:
-            """驱动探测可能启动进程，不能占用全局锁。"""
+            """驱动探测与原始终态读取都在全局锁外。"""
+            nonlocal history
             staged = await self._stage_session_activation(session, fresh=fresh)
             await session.prepare_execution(staged.driver, staged.binding, staged.config)
+            if (
+                not session.activated
+                and session.state is SessionState.IDLE
+                and session.loop_status == "no"
+                and self.is_terminal(session.id)
+            ):
+                # 启动时会把历史终态归一成 IDLE，内存字段不足以还原数据库原行。
+                history = await self.event_router.get_session(session.id)
             return staged
 
         async def attach(loop: SingleLoopEngine) -> None:
@@ -1368,14 +1379,28 @@ class Orchestrator:
                 await self._post_attach_hook(session)
             await self._emit_activation_receipt(session)
 
-        async def recover(staged: _StagedActivation) -> None:
-            """重启重置原生标识后若接管失败，要能从旧断点重试。"""
-            if fresh:
-                session.native_session_id = staged.original_native_id
-                session.config.codex_subscription_home = (
-                    staged.original_config.codex_subscription_home
+        def validate(staged: _StagedActivation) -> None:
+            """在注册锁内、任何修改之前确认准备依据仍有效。"""
+            if (
+                session.config != staged.original_config
+                or session.native_session_id != staged.original_native_id
+            ):
+                raise ValueError(
+                    "Session execution context changed during preparation. Retry activation."
                 )
-            await self.pool.persist(session)
+
+        async def recover(staged: _StagedActivation) -> None:
+            """只还原本次应用的配置字段，原配置对象仍由池持有。"""
+            original = staged.original_config
+            session.config.provider_index = original.provider_index
+            session.config.model = original.model
+            session.config.reviewer = original.reviewer
+            session.config.runtime = original.runtime
+            session.config.codex_subscription_home = original.codex_subscription_home
+            if history is not None:
+                await self.event_router.store_session(session.id, **history)
+            else:
+                await self.pool.persist(session)
 
         started = await self._runtime.activate(
             session,
@@ -1387,7 +1412,8 @@ class Orchestrator:
             attach=attach,
             close=lambda: self._close_file_change_contexts(session.id),
             release=lambda: self._release_session_resources(session.id),
-            recover=recover,
+            validate=validate,
+            recover=recover if prepare is not None or fresh else None,
         )
         if started:
             logger.info("Activated independent runtime for session %s", session.id)
@@ -1433,14 +1459,7 @@ class Orchestrator:
         prepare: Callable[[], Awaitable[None]] | None,
         fresh: bool,
     ) -> SingleLoopEngine:
-        """锁内复查上下文、落快照并接管循环。"""
-        if (
-            session.config != staged.original_config
-            or session.native_session_id != staged.original_native_id
-        ):
-            raise ValueError(
-                "Session execution context changed during preparation. Retry activation."
-            )
+        """锁内落快照并接管循环。"""
         changed = await _apply_staged_session_config(session, staged, prepare=prepare, fresh=fresh)
         if changed:
             await self.pool.persist(session)

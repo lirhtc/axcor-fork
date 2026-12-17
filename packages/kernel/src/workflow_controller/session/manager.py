@@ -202,7 +202,7 @@ class SessionPool:
             and session.driver is None
         ):
             # resume 可能只写过 running；驱动错误还可能只更新了内存。
-            if session.generation:
+            if session.activated:
                 await self._persist_session(session)
             return
         await self.stop(session.id)

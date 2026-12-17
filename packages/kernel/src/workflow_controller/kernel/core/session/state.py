@@ -71,6 +71,7 @@ class SessionControl:
         self.id = session_id
         self.control_lock = asyncio.Lock()
         self.generation = 0
+        self.activated = False
         self.discarded = False
         self._state: SessionState = SessionState.IDLE
         # 状态迁移钩子：任意 SessionState 变化时同步回调（发射方负责进总线）
@@ -299,6 +300,7 @@ class SessionControl:
         hold, result, last = self.loop_hold, self.result, self.last_stop_reason
         paused, stopped, resume = self.pause_requested, self._stop_requested, self._resume_next
         reprompt, elapsed = self._resume_reprompt, self.active_seconds
+        iteration = self.current_iteration
 
         def restore() -> None:
             """执行资源已释放，暂停时钟和原停止原因保持不变。"""
@@ -308,6 +310,7 @@ class SessionControl:
             else:
                 self.pause_event.set()
             self._resume_reprompt, self.active_seconds = reprompt, elapsed
+            self.current_iteration = iteration
             self.loop_hold, self.result, self.last_stop_reason = hold, result, last
             self.loop_status, self.stop_reason = status, reason
             self.state = state

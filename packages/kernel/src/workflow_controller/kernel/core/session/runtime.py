@@ -167,6 +167,7 @@ class SessionRuntime[L: Loop]:
         attach: Callable[[L], Awaitable[None]],
         close: Action,
         release: Action,
+        validate: Callable[[T], None] | None = None,
         recover: Callable[[T], Awaitable[None]] | None = None,
     ) -> bool:
         """锁外准备；锁内接管、登记、挂靠和回执。停止使旧准备失效。"""
@@ -189,8 +190,9 @@ class SessionRuntime[L: Loop]:
                         or self.running(sid)
                     ):
                         return False
-                    if session.loop_status == "no":
-                        restore = session.checkpoint()
+                    if validate is not None:
+                        validate(staged)
+                    restore = session.checkpoint()
                     loop = await install(staged)
                     runner = self._run(sid, loop, lock, close, release)
                     try:
@@ -201,21 +203,24 @@ class SessionRuntime[L: Loop]:
                     self.loops[sid] = loop
                     self.tasks[sid] = task
                     await attach(loop)
+                    session.activated = True
             except (Exception, asyncio.CancelledError):
                 # 全局锁已释放，允许任务的 finally 取锁收尾。
+                if restore is None:
+                    raise
                 if task is None:
                     await finish_rollback(release)
                 else:
                     loop.request_stop()
                     await finish_rollback(lambda: task)
-                if restore is not None:
-                    restore()
-                    if recover is not None:
-                        await finish_rollback(lambda: recover(staged))
+                restore()
+                if recover is not None:
+                    await finish_rollback(lambda: recover(staged))
                 raise
             finally:
-                # 即使第一轮立即完成，重叠准备的请求也不得再次启动。
-                session.generation += 1
+                # 未进入安装阶段的请求不能让并发准备失效。
+                if restore is not None:
+                    session.generation += 1
             return True
 
     async def _run(

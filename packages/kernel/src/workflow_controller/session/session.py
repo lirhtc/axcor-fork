@@ -242,6 +242,24 @@ class Session(SessionControl):
         """暂停并回收当前驱动。"""
         await self.suspend(self._driver)
 
+    def checkpoint(self) -> Callable[[], None]:
+        """补充重启重置的宿主字段，回滚不替换会话和配置对象。"""
+        restore_control = super().checkpoint()
+        native = self.native_session_id
+        retry = self.retry_scheduled_at, self.retry_count
+        stage = self.pending_stage_review, self.last_worker_text, self.stages_complete
+        activity = self.last_activity, self.current_prompt, self.last_error
+
+        def restore() -> None:
+            """先恢复宿主字段，再通知控制状态变化。"""
+            self.native_session_id = native
+            self.retry_scheduled_at, self.retry_count = retry
+            self.pending_stage_review, self.last_worker_text, self.stages_complete = stage
+            self.last_activity, self.current_prompt, self.last_error = activity
+            restore_control()
+
+        return restore
+
     def reset(self) -> None:
         self.state = SessionState.IDLE
         self.pause_requested = False
