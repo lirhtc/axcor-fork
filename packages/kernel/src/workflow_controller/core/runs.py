@@ -555,19 +555,39 @@ class RunStore:
         """
         return await asyncio.to_thread(self._discard_affiliation_locked, session_id, delete_roster)
 
+    async def record_group_control(self, run_id: str, *, stop: bool, closed: bool) -> None:
+        await asyncio.to_thread(self._record_group_control_locked, run_id, stop, closed)
+
+    def _record_group_control_locked(self, run_id: str, stop: bool, closed: bool) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO resource_group_control(run_id, stop_requested, closed)"
+                " VALUES (?, ?, ?) ON CONFLICT(run_id) DO UPDATE SET"
+                " stop_requested = MAX(stop_requested, excluded.stop_requested),"
+                " closed = MAX(closed, excluded.closed)",
+                (run_id, stop, closed),
+            )
+
     async def resource_group(self, run_id: str) -> ResourceGroup:
         return await asyncio.to_thread(self._resource_group_locked, run_id)
 
     def _resource_group_locked(self, run_id: str) -> ResourceGroup:
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT g.group_id, r.max_parallel FROM resource_groups g"
-                " JOIN runs r USING(run_id) WHERE g.run_id = ?",
+                "SELECT g.group_id, r.max_parallel, c.stop_requested, c.closed"
+                " FROM resource_groups g JOIN runs r USING(run_id)"
+                " LEFT JOIN resource_group_control c USING(run_id) WHERE g.run_id = ?",
                 (run_id,),
             ).fetchone()
         if row is None:
             raise RunNotFoundError(run_id)
-        return ResourceGroup(row["group_id"], run_id, row["max_parallel"])
+        return ResourceGroup(
+            row["group_id"],
+            run_id,
+            row["max_parallel"],
+            bool(row["stop_requested"]),
+            bool(row["closed"]),
+        )
 
     async def group_session_ids(self, group_id: str) -> list[str]:
         return await asyncio.to_thread(self._group_session_ids_locked, group_id)
@@ -863,11 +883,21 @@ class RunStore:
                 raise ValueError(f"run {run_id} 终态已是 {current.status}，不许改判为 {status}")
             if current.finished_at is not None:  # 终态已落且与请求相同：本次不写，原样返回
                 return FinishResult(record=current, was_applied=False)
-            conn.execute(
+            update = conn.execute(
                 "UPDATE runs SET status = ?, finished_at = ?, error = ?,"
-                " pause_reason = NULL WHERE run_id = ?",
-                (status, datetime.now(tz=UTC).isoformat(), error, run_id),
+                " pause_reason = NULL WHERE run_id = ? AND finished_at IS NULL"
+                " AND (? OR NOT EXISTS (SELECT 1 FROM resource_group_control c"
+                " WHERE c.run_id = runs.run_id AND c.stop_requested = 1))",
+                (
+                    status,
+                    datetime.now(tz=UTC).isoformat(),
+                    error,
+                    run_id,
+                    status == RunStatus.STOPPED,
+                ),
             )
+            if not update.rowcount:
+                raise ValueError(f"run {run_id} 已受理停止或已结束")
             row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             return FinishResult(record=_to_record(row), was_applied=True)
 

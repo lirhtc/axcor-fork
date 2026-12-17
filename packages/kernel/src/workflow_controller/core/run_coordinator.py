@@ -203,30 +203,6 @@ class _GroupControlEngine:
         self.emit_paused(run_id, rt, {"reason": reason})
         return await self.gated_run(run_id)
 
-    async def stop_run(self, run_id: str) -> RunRecord:
-        """终态控制：受理即取得终态裁决权；run 任务收尾轮后统一走终态序列。"""
-        coord = self._coord
-        run = await self.gated_run(run_id)
-        if run.status in TERMINAL_STATUSES:
-            return run  # 查账 no-op（驱动裁决先落账的同款受理）
-        # 受理标记先置位（本段无 await）：mint→spawn 窗口内受理的 stop 不再拉起。
-        # container 无 spawn，置位即永久残留（无 run 任务退出可清），不设。
-        if run.kind == RunKind.WORKFLOW:
-            coord.mark_stop_accepted(run_id)
-        await coord.kill_run_processes(run_id)  # 进程组先于 session 停止
-        rt = coord.get_runtime(run_id)
-        if rt is not None:
-            coord.notify_run(run_id, ControlNotification(kind=ControlKind.STOPPED))
-            task = coord.get_run_task(run_id)
-            if task is not None:
-                await self._drain_run_task(task)
-        record = await coord.sequence_run_terminal(
-            run_id, finish_status=RunStatus.STOPPED, drain_timeout=STOP_DRAIN_TIMEOUT_S
-        )
-        if record is None:
-            raise RuntimeError("finish_status 给定时必须返回记录行")
-        return record
-
     async def steer_run(self, run_id: str, message: str) -> None:
         """run 级转向：有驱动经通知（驱动决定转向谁）；无驱动直播 RUNNING 成员并留痕。"""
         coord = self._coord
@@ -259,7 +235,7 @@ class _GroupControlEngine:
             raise ValueError(f"run {run_id} 是隐式 run（状态=成员投影，无独立控制）")
         return run
 
-    async def _drain_run_task(self, task: asyncio.Task[None]) -> None:
+    async def drain_run_task(self, task: asyncio.Task[None]) -> None:
         """run 任务的受控收尾：限时等退出，超时 cancel 后彻底收割。"""
         try:
             await asyncio.wait_for(asyncio.shield(task), STOP_DRAIN_TIMEOUT_S)
@@ -372,18 +348,37 @@ class _TerminalSequencer:
         self._coord = coordinator
         self._host = host
 
-    async def sequence(
-        self, run_id: str, *, finish_status: str | None, drain_timeout: float
-    ) -> RunRecord | None:
-        """终态收尾序列：排空在途出生→停成员→排空 spawn→置杀进程→清定时器→落终态（None=保持非终态）。"""
+    async def _drain(self, run_id: str, drain_timeout: float) -> bool:
         coord = self._coord
         await coord.drain_run_session_births(run_id, drain_timeout)
         for sid in await coord.list_run_session_ids(run_id):
-            with contextlib.suppress(Exception):
+            try:
                 await coord.stop_session(sid)
+            except Exception:
+                if not coord.session_is_terminal(sid):
+                    self._host.unconfirmed_sessions.setdefault(run_id, set()).add(sid)
+            else:
+                self._host.unconfirmed_sessions.get(run_id, set()).discard(sid)
         await coord.drain_run_process_spawns(run_id, drain_timeout)
         await coord.kill_run_processes(run_id)
         self._host.cancel_run_timers(run_id)
+        return self._host.resources_quiet(run_id)
+
+    async def sequence(
+        self,
+        run_id: str,
+        *,
+        finish_status: str | None,
+        drain_timeout: float,
+        closing: bool = False,
+    ) -> RunRecord | None:
+        """资源确认关闭后才允许业务终态落库。"""
+        coord = self._coord
+        await coord.groups.close(
+            run_id,
+            functools.partial(self._drain, run_id, drain_timeout),
+            persistent=closing or finish_status is not None,
+        )
         if finish_status is None:
             return None
         run = await coord.get_run(run_id)
@@ -445,6 +440,12 @@ class _RecoveryService:
 
     async def _recover_run(self, run: RunRecord, *, disabled: frozenset[str]) -> None:
         """单 run 恢复管线：分类判定 → 无驱动 run 状态重算 → 驱动重建 → 续跑。"""
+        if (
+            run.status not in TERMINAL_STATUSES
+            and (await self._coord.groups.for_run(run.run_id)).stop_requested
+        ):
+            await self._coord.stop_run(run.run_id)
+            return
         if run.status == RunStatus.PENDING:
             if "classify" not in disabled:
                 # start_run 的异常防护已同步回滚，此处兜底进程崩溃：
@@ -684,7 +685,7 @@ class RunCoordinator:
 
     async def stop_run(self, run_id: str) -> RunRecord:
         """终态控制：受理即取得终态裁决权，其后的驱动裁决不再落账。"""
-        return await self._group_control.stop_run(run_id)
+        return await self._workflow_controls.stop(run_id)
 
     async def steer_run(self, run_id: str, message: str) -> None:
         """注入用户指示（经组控引擎）。"""
@@ -694,6 +695,7 @@ class RunCoordinator:
         """终态 run 重开续跑：workflow 恢复驱动，container 立即重估收尾。"""
         reopened = await self._run_store.reopen(run_id)  # 非终态/implicit 在 store 拒绝
         self._stop_marked.discard(run_id)
+        self.groups.open_admission(run_id)
         self._run_kinds.pop(run_id, None)
         if reopened.kind == RunKind.WORKFLOW:
             driver = await self._restore_workflow_run(reopened)
@@ -951,6 +953,9 @@ class RunCoordinator:
     def mark_stop_accepted(self, run_id: str) -> None:
         """置 stop 受理标记（_spawn 同步复查，关闭 mint→spawn 窗口竞态）。"""
         self._stop_marked.add(run_id)
+        rt = self._runtimes.get(run_id)
+        if rt is not None:
+            rt.terminal_accepted = True
 
     def notify_run(self, run_id: str, notification: RunNotification) -> None:
         """通知入队并唤醒对应 run 任务。"""
@@ -1111,7 +1116,7 @@ class RunCoordinator:
         """删除前的运行面停机：已停的跳过，失败不阻断——记录以删除事务为准。"""
         if run.kind == RunKind.WORKFLOW and run.run_id in self._runtimes:
             with contextlib.suppress(Exception):
-                await self._group_control.stop_run(run.run_id)
+                await self._workflow_controls.stop(run.run_id)
             return
         with contextlib.suppress(Exception):
             await self._terminal.sequence(
@@ -1324,6 +1329,7 @@ class RunCoordinator:
         # 重启窗内的终态是瞬态（session 平面直通重启的 stop→重激活之间），不计收口
         if all(final(sid) and not self._orch.is_restarting(sid) for sid in session_ids):
             with contextlib.suppress(Exception):
+                await self._run_store.record_group_control(run_id, stop=False, closed=True)
                 await self._run_store.finish(run_id, RunStatus.COMPLETED)
 
     def _ghost_final(self, sid: str) -> bool:
@@ -2043,10 +2049,10 @@ class RunCoordinator:
         rt.stopping = True
         await self._persist_snapshot(rt)
         await self._persist_final_projection(rt)
-        if rt.terminal_accepted:
+        if rt.terminal_accepted or rt.run_id in self._stop_marked:
             return
         await self._terminal.sequence(
-            rt.run_id, finish_status=None, drain_timeout=STOP_DRAIN_TIMEOUT_S
+            rt.run_id, finish_status=None, drain_timeout=STOP_DRAIN_TIMEOUT_S, closing=True
         )
         # 已终态（竞态落败，如扫掠期间 stop 先落账）不覆账
         with contextlib.suppress(Exception):
@@ -2106,7 +2112,7 @@ class RunCoordinator:
                 {"detail": detail, "round": rt.rounds},
             )
         await self._terminal.sequence(
-            rt.run_id, finish_status=None, drain_timeout=STOP_DRAIN_TIMEOUT_S
+            rt.run_id, finish_status=None, drain_timeout=STOP_DRAIN_TIMEOUT_S, closing=True
         )
         # 已终态（竞态）不覆账
         with contextlib.suppress(Exception):

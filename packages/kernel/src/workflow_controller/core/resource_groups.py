@@ -24,7 +24,7 @@ from workflow_controller.plugin.run_driver import SessionActivated
 if TYPE_CHECKING:
     import asyncio
     import sqlite3
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     from workflow_controller.core.run_coordinator_helpers import RunRuntime
 
@@ -34,9 +34,12 @@ class ResourceGroup:
     group_id: str
     run_id: str
     max_parallel: int | None
+    stop_requested: bool = False
+    closed: bool = False
 
 
 class StateStore(Protocol):
+    async def record_group_control(self, run_id: str, *, stop: bool, closed: bool) -> None: ...
     async def resource_group(self, run_id: str) -> ResourceGroup: ...
     async def group_session_ids(self, group_id: str) -> list[str]: ...
 
@@ -106,6 +109,19 @@ class ResourceGroupManager:
         elif context:
             rt.in_flight_contexts.add(context)
 
+    async def request_stop(self, run_id: str) -> None:
+        self.pause_admission(run_id)
+        await self._state.record_group_control(run_id, stop=True, closed=False)
+
+    async def close(
+        self, run_id: str, drain: Callable[[], Awaitable[bool]], *, persistent: bool = True
+    ) -> None:
+        self.pause_admission(run_id)
+        if not await drain():
+            raise RuntimeError(f"run {run_id} 仍有资源未确认退出")
+        if persistent:
+            await self._state.record_group_control(run_id, stop=False, closed=True)
+
     async def for_run(self, run_id: str) -> ResourceGroup:
         return await self._state.resource_group(run_id)
 
@@ -134,4 +150,18 @@ def ensure_resource_groups(conn: sqlite3.Connection) -> None:
         SELECT 'rg:' || r.run_id, r.run_id FROM runs r
         WHERE NOT EXISTS(SELECT 1 FROM resource_groups g WHERE g.run_id = r.run_id)
         ON CONFLICT(run_id) DO NOTHING
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS resource_group_control (
+            run_id TEXT PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE,
+            stop_requested INTEGER NOT NULL,
+            closed INTEGER NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS reopen_run_group AFTER UPDATE OF reopened_at ON runs
+        WHEN NEW.reopened_at IS NOT NULL
+        BEGIN
+            DELETE FROM resource_group_control WHERE run_id = NEW.run_id;
+        END
     """)

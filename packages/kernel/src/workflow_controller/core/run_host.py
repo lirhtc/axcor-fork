@@ -123,6 +123,7 @@ class RunHost:
             str, set[asyncio.Task[None]]
         ] = {}  # run_id → 在途出生/重启任务集（收尾扫掠前排空）
         self.process_manager = ProcessManager()
+        self.unconfirmed_sessions: dict[str, set[str]] = {}
         self._processes: dict[
             str, dict[str, _ProcEntry]
         ] = {}  # run_id → run 键进程注册表（spawn 落定后写入）
@@ -350,7 +351,11 @@ class RunHost:
 
     def resources_quiet(self, run_id: str) -> bool:
         births = self._supervised.get(run_id, ())
-        return self.processes_quiet(run_id) and all(task.done() for task in births)
+        return (
+            not self.unconfirmed_sessions.get(run_id)
+            and self.processes_quiet(run_id)
+            and all(task.done() for task in births)
+        )
 
     def processes_quiet(self, run_id: str) -> bool:
         return not self.process_manager.pending(run_id) and all(
