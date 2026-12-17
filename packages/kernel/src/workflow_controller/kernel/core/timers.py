@@ -48,7 +48,7 @@ class RunTimers:
             handle.cancel()
 
     def cancel_run_timers(self, run_id: str) -> None:
-        """清 run 名下全部在途定时器（终态收尾用）。"""
+        """取消该 Run 所有未触发的定时器（终态收尾用）。"""
         for handle in self.pending.pop(run_id, {}).values():
             handle.cancel()
 

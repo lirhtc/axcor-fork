@@ -53,7 +53,7 @@ class _ProcEntry:
 
 
 class ProcessManager[Capture, Output]:
-    """管理每个 Run 的在途启动与进程组，输出和轨迹由宿主处理。"""
+    """管理每个 Run 的启动任务与进程组，输出和轨迹由宿主处理。"""
 
     def __init__(
         self,
@@ -107,14 +107,14 @@ class ProcessManager[Capture, Output]:
         return proc_id
 
     def _drop_spawn(self, run_id: str, task: asyncio.Task[None]) -> None:
-        """启动落定后移除在途任务，空集合随之回收。"""
+        """启动完成后移除任务，空集合随之回收。"""
         tasks = self._spawn_tasks[run_id]
         tasks.discard(task)
         if not tasks:
             del self._spawn_tasks[run_id]
 
     async def drain_process_spawns(self, run_id: str, timeout_s: float) -> None:
-        """等待当前在途启动任务，超时不取消。"""
+        """等待当前尚未完成的启动任务，超时不取消。"""
         pending = [task for task in self._spawn_tasks.get(run_id, ()) if not task.done()]
         if pending:
             await asyncio.wait(pending, timeout=timeout_s)
@@ -128,8 +128,7 @@ class ProcessManager[Capture, Output]:
     async def kill_processes(self, run_id: str, context: str | None = None) -> None:
         """杀 run 键进程组（SIGTERM→宽限→SIGKILL，竞态容忍；幂等）。
 
-        入口先排空在途受监督 spawn 任务：注册表项在 spawn 落定后才写入，
-        不排空则「已派发未落定」的进程不在注册表、kill 静默漏杀成孤儿。
+        启动成功后才登记进程。先等待已派发的启动任务，避免漏杀进程。
         受害者先记组杀标记，退出通知据此带 plane_killed（驱动区分组杀
         与外部信号死亡，不凭 rc 符号推断）。
         """
@@ -143,7 +142,7 @@ class ProcessManager[Capture, Output]:
             if context is None or entry.context == context
         ]
         for _, entry in victims:
-            # 已退出的残留条目不再打标记——其退出通知早已发出，打了无人消费
+            # 已取得退出码的进程保留原退出原因。
             if entry.returncode is None:
                 entry.plane_killed = True
         for _, entry in victims:
@@ -184,8 +183,7 @@ class ProcessManager[Capture, Output]:
         capture = await self._capture(run_id, cmd, cwd, context)
         try:
             if cwd:
-                # run 工作目录是 agent 产物的家：首次使用即建（含 parents），
-                # bash 与后续成员不因目录缺席而失败
+                # 首次执行前创建工作目录，供 bash 和后续成员使用。
                 Path(cwd).mkdir(parents=True, exist_ok=True)
             merged_env = dict(os.environ)
             merged_env.update(env or {})

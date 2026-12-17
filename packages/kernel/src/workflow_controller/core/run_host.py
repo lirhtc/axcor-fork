@@ -280,7 +280,7 @@ class RunHost:
         await self._processes.drain_process_spawns(run_id, timeout_s)
 
     async def kill_processes(self, run_id: str, context: str | None = None) -> None:
-        """排空在途启动并终止匹配的进程组。"""
+        """等待启动任务完成，再终止匹配的进程组。"""
         await self._processes.kill_processes(run_id, context)
 
     def arm_timer(self, run_id: str, timer_id: str, delay_s: float) -> None:
@@ -292,7 +292,7 @@ class RunHost:
         self._timers.cancel_timer(run_id, timer_id)
 
     def cancel_run_timers(self, run_id: str) -> None:
-        """清 run 名下全部在途定时器。"""
+        """取消该 Run 所有未触发的定时器。"""
         self._timers.cancel_run_timers(run_id)
 
     async def read_artifact(

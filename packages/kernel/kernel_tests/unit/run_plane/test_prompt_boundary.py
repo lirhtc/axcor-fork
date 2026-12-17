@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""六条人工输入路径共用的顺序、权限与回执契约。"""
+"""六条人工输入路径共用的顺序、权限与回执约定。"""
 
 import asyncio
 import threading
@@ -53,7 +53,7 @@ from workflow_controller.session.session import SessionState
 
 @pytest.fixture
 async def orch(tmp_path):
-    """非 boot 的真实池、总线及临时账本。"""
+    """非 boot 的真实池、总线及临时数据库。"""
     host = Orchestrator(AppConfig(project_dir=str(tmp_path)))
     yield host
     await host.shutdown()
