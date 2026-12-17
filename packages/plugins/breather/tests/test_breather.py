@@ -1946,3 +1946,41 @@ async def test_context_probe_uses_worker_probe_for_api_key_codex(tmp_path):
     )
     driver.query.assert_not_called()
     driver.stop.assert_awaited_once()
+
+
+@pytest.mark.parametrize("handoff", [True, False])
+async def test_stop_chain_returns_first_decision(handoff, monkeypatch):
+    """真实 breather 优先于宿主预检查和 Reviewer，短路后仍投递给观察者。"""
+    from workflow_controller.core.reviewer import ReviewerInterceptor
+    from workflow_controller.event.event_bus import EventBus, InterceptResult
+    from workflow_controller.event.type_registry import EventTypeRegistry
+
+    session = _make_session()
+    orch = _make_orchestrator(session, [_live_usage_event(150000 if handoff else 500)])
+    bus = orch.bus = EventBus(orch.event_router, EventTypeRegistry())
+    orch.get_reviewer_mode.return_value = "manual"
+    ReviewerInterceptor(orch, bus, MagicMock()).register()
+    pre = AsyncMock(return_value=None)
+    bus.intercept("stop_requested", pre, priority=5)
+    plugin = BreatherPlugin(_cfg(), MagicMock())
+    plugin.install(_ctx(orch))
+    finalize = AsyncMock()
+    monkeypatch.setattr(plugin, "finalize_handoff", finalize)
+    observer = AsyncMock()
+    bus.observe_all_awaited(observer)
+    event = Event.create(session.id, 1, "stop_requested")
+
+    result = await bus.emit(event)
+    orch.event_router.store.assert_awaited_once_with(event)
+    observer.assert_awaited_once_with(event)
+    if handoff:
+        assert result == InterceptResult(action="let_exit", source=plugin.config.name)
+        pre.assert_not_awaited()
+        orch.get_reviewer_mode.assert_not_called()
+        await asyncio.sleep(0)
+        finalize.assert_awaited_once_with(session)
+    else:
+        pre.assert_awaited_once_with(event)
+        orch.get_reviewer_mode.assert_called_once_with(session.id)
+        assert result == InterceptResult(action="stop")
+        finalize.assert_not_called()
