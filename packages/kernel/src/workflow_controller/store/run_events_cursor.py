@@ -26,7 +26,8 @@ from __future__ import annotations
 
 import base64
 import json
-from typing import TYPE_CHECKING, Any
+from heapq import merge
+from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
     from workflow_controller.store.event_store import EventStore
@@ -39,11 +40,48 @@ _DEFAULT_LIMIT = 200
 _MAX_LIMIT = 1000
 
 
+class RunHistory(Protocol):
+    """运行及插件已经写入的历史。"""
+
+    def get_run_events_sync(
+        self, run_id: str, since_id: int = 0, limit: int | None = None
+    ) -> list[dict[str, Any]]: ...
+
+
+class SessionHistory(Protocol):
+    """会话事件的只读视图。"""
+
+    def get_stamped_events_sync(
+        self, run_id: str, since_id: int = 0, limit: int | None = None
+    ) -> list[dict[str, Any]]: ...
+
+
+class LegacyHistory:
+    """以旧的切页顺序合并两个独立来源，避免重放事件。"""
+
+    def __init__(self, runs: RunHistory, sessions: SessionHistory) -> None:
+        self.runs = runs
+        self.sessions = sessions
+
+    def page(self, run_id: str, re_since: int, ev_since: int, bound: int) -> list[dict[str, Any]]:
+        """按各来源的主键推进，与时间戳和 uuid 无关。"""
+        from itertools import islice
+
+        run_rows = self.runs.get_run_events_sync(run_id, re_since, limit=bound)
+        member_rows = self.sessions.get_stamped_events_sync(run_id, ev_since, limit=bound)
+        rows = merge(
+            (dict(r, source=_SOURCE_RUN_EVENTS) for r in run_rows),
+            (dict(r, source=_SOURCE_EVENTS) for r in member_rows),
+            key=lambda r: (r["id"], _SOURCE_RANK[r["source"]]),
+        )
+        return list(islice(rows, bound))
+
+
 class RunEventsCursor:
     """run 事件增量游标：一次调用返回合并序事件与下轮游标。"""
 
     def __init__(self, store: EventStore) -> None:
-        self._store = store
+        self._history = LegacyHistory(store, store)
 
     @staticmethod
     def _encode_cursor(run_events_id: int, events_id: int) -> str:
@@ -85,18 +123,5 @@ class RunEventsCursor:
         """
         bound = min(max(limit or _DEFAULT_LIMIT, 1), _MAX_LIMIT)
         re_since, ev_since = self._decode_cursor(cursor) if cursor else (0, 0)
-        merged = sorted(
-            [
-                *(
-                    dict(r, source=_SOURCE_RUN_EVENTS)
-                    for r in self._store.get_run_events_sync(run_id, re_since, limit=bound)
-                ),
-                *(
-                    dict(r, source=_SOURCE_EVENTS)
-                    for r in self._store.get_stamped_events_sync(run_id, ev_since, limit=bound)
-                ),
-            ],
-            key=lambda r: (r["id"], _SOURCE_RANK[r["source"]]),
-        )
-        page = merged[:bound]
+        page = self._history.page(run_id, re_since, ev_since, bound)
         return page, self._cursor_for(page, re_since, ev_since), bound
