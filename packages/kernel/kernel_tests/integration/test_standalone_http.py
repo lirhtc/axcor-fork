@@ -179,11 +179,17 @@ def test_standalone_backend_accepts_independent_clients(
 
         recovering = second.post("/api/v1/runs", json=spec).raise_for_status().json()
         recovering_run = f"/api/v1/runs/{recovering['run_id']}"
-        # 投影应答经 Run 队列，等待初始决策与快照落盘后再模拟异常退出。
+        # 状态投影可能先于首次决定返回。进度一旦可见就强杀，不额外等待空闲快照。
         state = second.get(f"{recovering_run}/state").raise_for_status().json()
         assert state["driver"]["behavior"] == "resumable", state
-        bookmark = second.get(f"{recovering_run}/events").raise_for_status().json()
-        assert "fake_progress" in {event["event_type"] for event in bookmark["events"]}
+        deadline = time.monotonic() + 10
+        while True:
+            bookmark = second.get(f"{recovering_run}/events").raise_for_status().json()
+            types = [event["event_type"] for event in bookmark["events"]]
+            if "fake_progress" in types or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        assert types.count("fake_progress") == 1, bookmark
         backend.kill()
         backend.wait(timeout=10)
 

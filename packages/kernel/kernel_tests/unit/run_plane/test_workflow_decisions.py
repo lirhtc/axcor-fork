@@ -14,13 +14,64 @@
 
 """应用恢复的故障边界。"""
 
+import asyncio
+import sqlite3
+from contextlib import closing
+from types import SimpleNamespace
+
 import pytest
 
+from workflow_controller.core.run_coordinator import RunConfig
 from workflow_controller.core.run_host import RunHost
 from workflow_controller.core.workflow_decisions import DecisionStore
 from workflow_controller.plugin.run_driver import SessionSpec, StartSession
+from workflow_controller.plugins.fake_driver.plugin import FakeRunDriverFactory
+from workflow_controller.store.event_store import EventStore
 
 from .test_run_coordinator import FakeFactory, Harness
+
+
+async def test_recover_immediately_after_progress(tmp_path, monkeypatch):
+    """仅发布进度时，事件一旦可见，即使未进入空闲轮也能恢复原 Run。"""
+    live = Harness(tmp_path, FakeRunDriverFactory())
+    events = EventStore(live.store.db_path)
+    live.so.event_router = SimpleNamespace(default_store=events)
+    recovery_dir = tmp_path / "restart"
+    recovery_dir.mkdir()
+    captured = asyncio.Event()
+    publish = events.store_run_event
+
+    async def capture_at_progress(run_id, event_type, *args, **kwargs):
+        """在事件提交后、派发返回前保存故障点，不依赖调度速度。"""
+        await publish(run_id, event_type, *args, **kwargs)
+        if event_type == "fake_progress":
+            with (
+                closing(sqlite3.connect(live.store.db_path)) as source,
+                closing(sqlite3.connect(recovery_dir / "events.db")) as target,
+            ):
+                source.backup(target)
+            captured.set()
+
+    monkeypatch.setattr(events, "store_run_event", capture_at_progress)
+    try:
+        config = RunConfig(format="fake@1", params={"behavior": "resumable"})
+        run = await live.coord.start_run(config, live.program)
+        await asyncio.wait_for(captured.wait(), 5)
+    finally:
+        await live.coord.shutdown()
+        live.store.close()
+
+    reboot = Harness(recovery_dir, FakeRunDriverFactory())
+    restored = EventStore(reboot.store.db_path)
+    reboot.so.event_router = SimpleNamespace(default_store=restored)
+    try:
+        await reboot.coord.recover_at_boot()
+        assert await reboot.await_terminal(run.run_id) == "completed"
+        history = restored.get_run_events_sync(run.run_id)
+        assert [e["event_type"] for e in history] == ["fake_progress", "fake_resumed"]
+    finally:
+        await reboot.coord.shutdown()
+        reboot.store.close()
 
 
 async def test_transaction_rolls_back_and_replays(tmp_path):

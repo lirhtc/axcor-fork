@@ -26,6 +26,7 @@ from workflow_controller.core.run_coordinator_helpers import LoopState
 from workflow_controller.core.runs import RunStatus
 from workflow_controller.core.workflow_decisions import DecisionStore
 from workflow_controller.plugin.run_driver import (
+    EmitEvent,
     ProcessExit,
     RunOccupiedError,
     StartProcess,
@@ -138,7 +139,8 @@ class WorkflowController:
                 if isinstance(action, StartSession)
                 or (isinstance(action, StartProcess) and track and track(action.context))
             ]
-            if starts or notes:
+            # 驱动首轮可能只发布进度。客户端看到事件时必须已有恢复快照。
+            if starts or notes or any(isinstance(action, EmitEvent) for action in actions):
                 snapshot = await call(rt, "snapshot")
                 completed = tuple(
                     rt.process_commands.pop(n.proc_id)
