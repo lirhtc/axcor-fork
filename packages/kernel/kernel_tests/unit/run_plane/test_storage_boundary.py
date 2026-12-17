@@ -20,6 +20,7 @@ from __future__ import annotations
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -140,7 +141,12 @@ async def test_affiliation_writes_rebuild_and_conflicts(tmp_path, sqlite):
     assert restored.resolve("i").run_id == implicit
     rows = await store.list_run_affiliations()
     assert next(row for row in rows if row.session_id == "s").native_session_id == "new"
-    assert await restored.discard("i") == implicit
+    # 重启时按 Run 类型清理孤儿，同时修复冲突的配置。
+    session = SimpleNamespace(id="s", config=SimpleNamespace(run_id="obsolete"))
+    pool = SimpleNamespace(list_sessions=lambda: [session], persist=AsyncMock())
+    await restored.recover_at_boot(pool)
+    assert session.config.run_id == run.run_id
+    pool.persist.assert_awaited_once_with(session)
     assert restored.resolve("i") is None
     assert await restored.discard("i") is None
     with pytest.raises(RunNotFoundError):
@@ -214,6 +220,10 @@ async def test_failed_append_does_not_dispatch_or_advance_cursors(tmp_path):
         failed = Event.create("s", 2, "fail")
         with pytest.raises(sqlite3.IntegrityError):
             await bus.emit(failed)
+        failed_run = Event.create("", 2, "fail")
+        failed_run.run_id = run.run_id
+        with pytest.raises(sqlite3.IntegrityError):
+            await bus.emit(failed_run)
         with pytest.raises(sqlite3.IntegrityError):
             await router.store_many([Event.create("s", 2, "item"), failed])
         with pytest.raises(sqlite3.IntegrityError):

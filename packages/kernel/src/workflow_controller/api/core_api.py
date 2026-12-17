@@ -19,8 +19,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -34,7 +32,7 @@ from workflow_controller.api.run_api import RunAPI
 from workflow_controller.api.session_api import SessionAPI
 from workflow_controller.api.usage_api import UsageAPI
 from workflow_controller.api.watchdog_api import WatchdogAPI
-from workflow_controller.core.orchestrator import InstanceAlreadyRunningError
+from workflow_controller.core.orchestrator import InstanceAlreadyRunningError, rollback_startup
 from workflow_controller.core.run_coordinator import RunCoordinator
 from workflow_controller.hooks.server import HookServerStartupError
 from workflow_controller.store.run_events_cursor import RunEventsCursor
@@ -45,8 +43,6 @@ if TYPE_CHECKING:
     from workflow_controller.config.settings import AppConfig
     from workflow_controller.core.orchestrator import Orchestrator
     from workflow_controller.plugin.base import Plugin
-
-log = logging.getLogger(__name__)
 
 
 class BootError(RuntimeError):
@@ -106,16 +102,6 @@ def create_core_api(
         watchdog=watchdog,
         plugin_by_name=plugin_by_name,
     )
-
-
-async def _rollback_boot(orch: Orchestrator, unregistered: RunCoordinator | None) -> None:
-    """尚未移交的协调者可能已启动驱动，须在宿主资源之前关停。"""
-    if unregistered is not None:
-        try:
-            await unregistered.shutdown()
-        except (Exception, asyncio.CancelledError):
-            log.exception("恢复失败后协调者关停异常，继续关停宿主")
-    await orch.shutdown()
 
 
 async def boot(
@@ -184,17 +170,8 @@ async def boot(
         orch.config_api = api.config  # type: ignore[attr-defined]
         return orch, api
     except BaseException:
-        # 即使调用方再次取消，也等关停结束才把原错误交给它，允许同目录重试。
-        cleanup = asyncio.create_task(_rollback_boot(orch, unregistered))
-        while not cleanup.done():
-            try:
-                await asyncio.shield(cleanup)
-            except asyncio.CancelledError:
-                continue
-            except Exception:
-                break
-        try:
-            cleanup.result()
-        except (Exception, asyncio.CancelledError):
-            log.exception("恢复失败后宿主关停异常")
+        await rollback_startup(
+            orch.shutdown,
+            stop_runs=unregistered.shutdown if unregistered is not None else None,
+        )
         raise

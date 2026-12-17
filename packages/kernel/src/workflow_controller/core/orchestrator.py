@@ -148,6 +148,31 @@ RUNTIME_GRACEFUL_DRAIN_S = 10.0
 RUNTIME_CANCEL_DRAIN_S = 1.0
 
 
+async def rollback_startup(
+    stop_host: Callable[[], Awaitable[None]],
+    *,
+    stop_runs: Callable[[], Awaitable[None]] | None = None,
+) -> None:
+    """先释放尚未注册的驱动，再关停宿主，保留启动阶段的原始异常。"""
+
+    async def cleanup() -> None:
+        """单步清理失败不能跳过下一步。"""
+        for stop in (stop_runs, stop_host):
+            if stop is not None:
+                try:
+                    await stop()
+                except (Exception, asyncio.CancelledError):
+                    logger.exception("启动失败后的关停步骤异常")
+
+    # 即使调用方再次取消，也等实例锁释放后才允许它重试。
+    task = asyncio.create_task(cleanup())
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+
+
 class InstanceAlreadyRunningError(RuntimeError):
     """同目录已有 controller 实例运行，拒绝启动。"""
 
@@ -387,10 +412,7 @@ class Orchestrator:
         except BaseException:
             # Hook Server 自行回滚后已释放实例锁，不能再对同一目录执行关停。
             if self._instance_lock_fd is not None:
-                try:
-                    await asyncio.shield(self.shutdown())
-                except (Exception, asyncio.CancelledError):
-                    logger.exception("启动失败后关停异常")
+                await rollback_startup(self.shutdown)
             raise
 
     async def _start_services(self) -> None:
