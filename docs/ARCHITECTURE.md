@@ -114,9 +114,10 @@ Workflow Controller 的运行时对象存在必要的双向协作（例如 `sess
 | `api/http/routes`、`headless` | 除 `api` 外的 `workflow_controller.*` 后端内部包 | 内核 HTTP 路由只能额外依赖 `api/http/routes` 同目录模块，不得回导应用工厂与挂载层；`api/http/app.py` 与 `headless.py` 是本仓仅有的两个组合根 |
 | `transcript`（中性转录层） | 一切 `workflow_controller.*` 包（含 `__main__`），只依赖标准库 | 转录源定位与 claude-jsonl / opencode.db 编解码；只做格式翻译，不进控制面 |
 | `api`、`core` | 具体 `workflow_controller.plugins.*` | 公共计算放入中立约定模块，插件状态通过公开 API/端口读取 |
-| `plugin` SDK | `core`、`api`、`web`、具体 `plugins.*` | SDK 只定义契约，不反向绑定宿主实现 |
-| `plugins.<name>` | 其他 `plugins.<name>` 以及 `core`、`driver`、`store`、`api`、`web` | 内置插件只依赖 SDK、服务端口与公共基础包；宿主私有实现必须通过端口访问 |
-| `driver`、`event`、`hooks`、`store`、`watchdog` | `api`、`web`、具体 `plugins.*` | 底层运行时不得反向进入控制面或领域插件 |
+| `plugin` SDK | `core`、`kernel`、`api`、`web`、具体 `plugins.*` | SDK 只定义接口，不反向绑定宿主实现 |
+| `plugins.<name>` | 其他 `plugins.<name>` 以及 `core`、`kernel`、`driver`、`store`、`api`、`web` | 内置插件只依赖 SDK、服务端口与公共基础包，宿主私有实现必须通过端口访问 |
+| `kernel/core` | `kernel/adapters`、`kernel/bootstrap`、`core`、`store`、`event` | 资源接口与默认实现分离，见[内核事件链](specs/kernel-event-boundary.md) |
+| `driver`、`event`、`hooks`、`kernel`、`store`、`watchdog` | `api`、`web`、具体 `plugins.*` | 底层运行时不得反向进入控制面或领域插件 |
 
 Import Linter 对当前无违规的边界实施零容忍检查：`plugin` SDK 不反向依赖宿主或具体插件，内置插件不依赖兄弟插件，低层运行时不反向进入控制面或领域插件，中性转录层零 workflow_controller 依赖。路由不回导组合根由架构测试的入口层规则实施，Console 静态模块不依赖内核由控制台仓的 Import Linter 检查实施。它检查源码中的直接导入并覆盖各包的子模块；经中立协议、事件或注入端口形成的间接依赖不作为违规。
 

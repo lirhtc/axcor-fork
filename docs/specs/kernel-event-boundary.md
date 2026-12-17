@@ -25,3 +25,16 @@ uv run pytest -q packages/kernel/kernel_tests/unit/run_plane/test_kernel_boundar
 ```
 
 清单用例和新增行为测试也随完整 pytest 执行。独立连接应在拦截时就能读到已提交的事件。写入失败不能通知观察者，取消等待中的调用不能撤销已提交的行。重新订阅后仍能通过原有 API 按游标补读。
+
+## 事件写入
+
+`store/event_store.py` 保留原构造函数、四个异步写入口和同步读取接口。`kernel/bootstrap.py` 为每个 EventStore 装配一个 `EventWriter`。该接口只区分会话和 Run 两类批次。单条写入使用长度为一的批次。`asyncio.to_thread` 仍在原异步入口执行，写实现只负责同步操作。
+
+| 位置 | 责任 |
+| --- | --- |
+| `kernel/core/store/events.py` | 定义两类事件写入的最小协议，不导入 SQLite |
+| `kernel/adapters/sqlite/event_writer.py` | 编码事件、按会话 UUID 更新、按 Run 追加。同一批 Run 事件使用锁内取得的同一时间 |
+| `kernel/adapters/sqlite/write_connection.py` | 每个库实例使用一把可重入锁和一条延迟打开的写连接。异常时回滚整个批次 |
+| `store/event_store.py` | 原有读连接、DDL、会话记录、评测和交接关系继续使用原表。非事件写入也使用同一事务入口 |
+
+运行时写入与控制器直接写入的调用方式不变。重新打开已有库后，用会话和 Run 的原游标分别补读。任一批次的后续记录失败时，独立读连接不能读到该批的前半部分，下一次提交也不能带出失败批次。

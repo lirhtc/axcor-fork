@@ -118,6 +118,7 @@ source_modules = ["workflow_controller.plugin"]
 forbidden_modules = [
     "workflow_controller.api",
     "workflow_controller.core",
+    "workflow_controller.kernel",
     "workflow_controller.plugins",
 ]
 allow_indirect_imports = true
@@ -138,6 +139,7 @@ source_modules = [
     "workflow_controller.driver",
     "workflow_controller.event",
     "workflow_controller.hooks",
+    "workflow_controller.kernel",
     "workflow_controller.store",
     "workflow_controller.watchdog",
 ]
@@ -157,6 +159,7 @@ forbidden_modules = [
     "workflow_controller.api",
     "workflow_controller.config",
     "workflow_controller.core",
+    "workflow_controller.kernel",
     "workflow_controller.driver",
     "workflow_controller.event",
     "workflow_controller.headless",
@@ -174,3 +177,17 @@ allow_indirect_imports = true
 [tool.coverage.run]
 source = ["workflow_controller"]
 omit = ["tests/*"]
+
+
+[[tool.importlinter.contracts]]
+id = "kernel-core-independence"
+name = "Kernel core must not depend on concrete adapters or host assembly"
+type = "forbidden"
+source_modules = ["workflow_controller.kernel.core"]
+forbidden_modules = [
+    "workflow_controller.kernel.adapters",
+    "workflow_controller.kernel.bootstrap",
+    "workflow_controller.core",
+    "workflow_controller.store",
+    "workflow_controller.event",
+]

@@ -40,6 +40,7 @@ REGISTERED_TOP_LEVEL_PACKAGES = frozenset(
         "driver",
         "event",
         "hooks",
+        "kernel",
         "plugin",
         "plugins",
         "resources",
@@ -181,6 +182,7 @@ def _builtin_plugin_rule(source_plugin: str, target: str) -> str | None:
             "workflow_controller.core",
             "workflow_controller.driver",
             "workflow_controller.store",
+            "workflow_controller.kernel",
             "workflow_controller.api",
             "workflow_controller.web",
         ),
@@ -198,6 +200,7 @@ def _runtime_layer_rule(source: str, target: str) -> str | None:
             "workflow_controller.event",
             "workflow_controller.hooks",
             "workflow_controller.store",
+            "workflow_controller.kernel",
             "workflow_controller.watchdog",
         ),
     ):
@@ -231,6 +234,7 @@ def _record_rule(record: ImportRecord) -> tuple[str | None, str]:
             target,
             (
                 "workflow_controller.core",
+                "workflow_controller.kernel",
                 "workflow_controller.api",
                 "workflow_controller.web",
                 "workflow_controller.plugins",

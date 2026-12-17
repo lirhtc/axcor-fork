@@ -18,10 +18,11 @@ import asyncio
 import contextlib
 import json
 import sqlite3
-import threading
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from workflow_controller.kernel import bootstrap
+from workflow_controller.kernel.adapters.sqlite.write_connection import SQLiteWriteConnection
 from workflow_controller.session.events import Event, EventType
 
 if TYPE_CHECKING:
@@ -194,20 +195,11 @@ def _create_handoff_tables(conn: sqlite3.Connection) -> None:
 class EventStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
-        # threading.RLock：跨线程同步原语（事件循环与 to_thread 工作线程共用）。
-        # 纪律：异步方法一律经 asyncio.to_thread 委托 *_locked 同步方法，禁止在
-        # 事件循环线程内直接 acquire——与工作线程竞争时会把整个事件循环卡住，
-        # 且可能被 SQLite busy_timeout=5s 放大。
-        self._lock = threading.RLock()
-        # 单写连接复用（热路径免每次建连）；跨线程使用一律持 self._lock
-        self._write_conn: sqlite3.Connection | None = None
+        # 事件和其他写操作共用连接。异步入口在线程中获取锁。
+        self._writes = SQLiteWriteConnection(db_path)
+        self._lock = self._writes.lock
+        self._writer = bootstrap.create_event_writer(self._writes)
         self._init_db()
-
-    @staticmethod
-    def _et_str(et: Any) -> str:
-        if isinstance(et, str):
-            return et
-        return str(et.value)
 
     @staticmethod
     def _et_parse(raw: str) -> Any:
@@ -215,28 +207,6 @@ class EventStore:
             return EventType(raw)
         except ValueError:
             return raw
-
-    @staticmethod
-    def _insert_event(conn: sqlite3.Connection, event: Event) -> None:
-        # uuid 为客户端幂等键：重放同 uuid 覆盖内容、保留原持久主键
-        conn.execute(
-            "INSERT INTO events (uuid, run_id, context, session_id, iteration,"
-            " timestamp, event_type, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-            " ON CONFLICT(uuid) DO UPDATE SET run_id=excluded.run_id,"
-            " context=excluded.context, session_id=excluded.session_id,"
-            " iteration=excluded.iteration, timestamp=excluded.timestamp,"
-            " event_type=excluded.event_type, data=excluded.data",
-            (
-                event.id,
-                event.run_id,
-                event.context,
-                event.session_id,
-                event.iteration,
-                event.timestamp.isoformat(),
-                EventStore._et_str(event.event_type),
-                json.dumps(event.data, default=str),
-            ),
-        )
 
     @staticmethod
     def _row_to_run_event(row: tuple) -> dict[str, Any]:
@@ -265,10 +235,10 @@ class EventStore:
         )
 
     async def store(self, event: Event) -> None:
-        await asyncio.to_thread(self._store_locked, event)
+        await asyncio.to_thread(self._writer.write_session, (event,))
 
     async def store_many(self, events: list[Event]) -> None:
-        await asyncio.to_thread(self._store_many_locked, events)
+        await asyncio.to_thread(self._writer.write_session, events)
 
     async def store_run_event(
         self,
@@ -280,7 +250,11 @@ class EventStore:
         timestamp: datetime | None = None,
     ) -> None:
         await asyncio.to_thread(
-            self._store_run_event_locked, run_id, event_type, data, context, timestamp
+            self._writer.write_run,
+            run_id,
+            ((event_type, data),),
+            context=context,
+            timestamp=timestamp,
         )
 
     async def store_run_events_batch(
@@ -291,7 +265,7 @@ class EventStore:
         context: str | None = None,
     ) -> None:
         """批量写 run 键事件（单事务多行；进程输出按读块聚合的落库通道）。"""
-        await asyncio.to_thread(self._store_run_events_batch_locked, run_id, events, context)
+        await asyncio.to_thread(self._writer.write_run, run_id, events, context=context)
 
     def get_run_events_sync(
         self, run_id: str, since_id: int = 0, limit: int | None = None
@@ -522,7 +496,7 @@ class EventStore:
         return row is not None
 
     def delete_session(self, session_id: str) -> None:
-        with self._lock, self._connect_write() as conn:
+        with self._writes.transaction() as conn:
             conn.execute("DELETE FROM events WHERE session_id = ?", (session_id,))
             conn.execute("DELETE FROM evaluations WHERE session_id = ?", (session_id,))
             conn.execute("DELETE FROM loop_results WHERE session_id = ?", (session_id,))
@@ -709,69 +683,6 @@ class EventStore:
         finally:
             conn.close()
 
-    def _connect_write(self) -> sqlite3.Connection:
-        # 单写连接：写路径复用（journal_mode=WAL 单写者序列化，持锁跨线程安全）
-        if self._write_conn is None:
-            conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-            conn.execute("PRAGMA busy_timeout=5000")
-            self._write_conn = conn
-        return self._write_conn
-
-    def _store_locked(self, event: Event) -> None:
-        with self._lock:
-            self._write_event(event)
-
-    def _store_many_locked(self, events: list[Event]) -> None:
-        # 批量单事务提交：整批一次 COMMIT
-        with self._lock, self._connect_write() as conn:
-            for event in events:
-                self._insert_event(conn, event)
-
-    def _write_event(self, event: Event) -> None:
-        with self._connect_write() as conn:
-            self._insert_event(conn, event)
-
-    # ── sessions 列表写面（普通单行写；mint/discard 的事务内嵌写归 RunStore 连接）──
-
-    def _store_run_event_locked(
-        self,
-        run_id: str,
-        event_type: Any,
-        data: dict[str, Any],
-        context: str | None,
-        timestamp: datetime | None,
-    ) -> None:
-        with self._lock, self._connect_write() as conn:
-            conn.execute(
-                "INSERT INTO run_events (run_id, context, timestamp, event_type, data)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (
-                    run_id,
-                    context,
-                    (timestamp or datetime.now(tz=UTC)).isoformat(),
-                    self._et_str(event_type),
-                    json.dumps(data, default=str),
-                ),
-            )
-
-    def _store_run_events_batch_locked(
-        self,
-        run_id: str,
-        events: Sequence[tuple[Any, dict[str, Any]]],
-        context: str | None,
-    ) -> None:
-        with self._lock, self._connect_write() as conn:
-            # 锁内取点：并发批量写的时间戳随主键序单调
-            now = datetime.now(tz=UTC).isoformat()
-            conn.executemany(
-                "INSERT INTO run_events (run_id, context, timestamp, event_type, data)"
-                " VALUES (?, ?, ?, ?, ?)",
-                [
-                    (run_id, context, now, self._et_str(et), json.dumps(data, default=str))
-                    for et, data in events
-                ],
-            )
-
     def _get_events_locked(
         self,
         session_id: str,
@@ -806,7 +717,7 @@ class EventStore:
         iteration: int,
         result: Any,
     ) -> int:
-        with self._lock, self._connect_write() as conn:
+        with self._writes.transaction() as conn:
             cursor = conn.execute(
                 "INSERT INTO evaluations (session_id, iteration, is_complete, progress, summary, feedback, artifacts) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -853,7 +764,7 @@ class EventStore:
         started_at: datetime | None,
         completed_at: datetime | None,
     ) -> None:
-        with self._lock, self._connect_write() as conn:
+        with self._writes.transaction() as conn:
             conn.execute(
                 "INSERT INTO loop_results "
                 "(session_id, iterations, status, error, final_evaluation_id, started_at, completed_at) "
@@ -926,7 +837,7 @@ class EventStore:
         return out
 
     def _upsert_roster_locked(self, fields: dict) -> None:
-        with self._lock, self._connect_write() as conn:
+        with self._writes.transaction() as conn:
             upsert_session_roster(conn, fields)
 
     def _update_roster_state_locked(
@@ -937,7 +848,7 @@ class EventStore:
         stop_reason: str | None,
         loop_hold: str | None,
     ) -> None:
-        with self._lock, self._connect_write() as conn:
+        with self._writes.transaction() as conn:
             sets = ["state = ?"]
             params: list = [state]
             if loop_status is not None:
@@ -962,7 +873,7 @@ class EventStore:
         stop_reason: str | None,
         loop_hold: str | None,
     ) -> None:
-        with self._lock, self._connect_write() as conn:
+        with self._writes.transaction() as conn:
             if loop_status == "yes":
                 conn.execute(
                     "UPDATE sessions SET loop_status = ?, stop_reason = NULL,"
@@ -977,14 +888,14 @@ class EventStore:
                 )
 
     def _update_roster_name_locked(self, session_id: str, name: str) -> None:
-        with self._lock, self._connect_write() as conn:
+        with self._writes.transaction() as conn:
             conn.execute(
                 "UPDATE sessions SET name = ? WHERE id = ?",
                 (name, session_id),
             )
 
     def _delete_roster_locked(self, session_id: str) -> None:
-        with self._lock, self._connect_write() as conn:
+        with self._writes.transaction() as conn:
             conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
 
     def _add_handoff_relation_locked(
@@ -993,7 +904,7 @@ class EventStore:
         to_session_id: str,
         handoff_doc: str | None,
     ) -> None:
-        with self._lock, self._connect_write() as conn:
+        with self._writes.transaction() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO handoff_relations "
                 "(from_session_id, to_session_id, handoff_doc, created_at) "
