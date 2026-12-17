@@ -80,7 +80,7 @@ from workflow_controller.core.workspace.versions import WorkspaceVersionReader
 from workflow_controller.plugin._lineage import IncompleteHistoryError, legacy_planner
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Sequence
 
     from workflow_controller.core.workspace.backend import WorkspaceBackend
     from workflow_controller.core.workspace.integration import (
@@ -145,43 +145,18 @@ class _RetractionPlan:
 
     invalidated: list[ScopeRecord]
     preserved: list[ReplayStep]
-    versions: WorkspaceVersions | None = None
+    versions: WorkspaceVersions
 
 
 @dataclass(frozen=True)
 class _RetractionContext:
-    """回退校验通过后的事实：根记录、当前线头、集成序、根检出落点与回退点。"""
+    """回退校验通过后的事实：根记录、当前线头、根检出落点与回退点。"""
 
     root: ScopeRecord
     head: str
     checkout: Path
-    order_pairs: list[tuple[str, str]]
     canonical_targets: list[list[str]]
     retract_commit: str
-
-
-# 回退波及时须废弃的写者状态：已集成/已释放的成果失效，活动/待集成的基线失效
-_INVALIDATABLE_STATES = (
-    ScopeState.INTEGRATED,
-    ScopeState.RELEASED,
-    ScopeState.ACTIVE,
-    ScopeState.AWAITING_INTEGRATION,
-)
-# 线上已有集成成果的写者状态：未被波及时按最晚集成提交定是否重放
-_SETTLED_STATES = (ScopeState.INTEGRATED, ScopeState.RELEASED)
-
-
-def _integration_facts(
-    order_pairs: Sequence[tuple[str, str]], target_scope_ids: Iterable[str]
-) -> tuple[dict[str, str], dict[str, str]]:
-    """自集成序取各作用域的最晚集成提交（重放判据）与各撤回目标的最早集成提交（谱系基准）。"""
-    latest: dict[str, str] = {}
-    pivots: dict[str, str] = {}
-    for scope_id, commit in order_pairs:
-        latest[scope_id] = commit
-        if scope_id in target_scope_ids:
-            pivots.setdefault(scope_id, commit)
-    return latest, pivots
 
 
 def _retract_metadata(context: _RetractionContext, plan: _RetractionPlan) -> dict[str, object]:
@@ -382,22 +357,11 @@ class WorkspaceManager:
         if replayed is not None:
             return replayed
         await self._tree.require_root_epoch(expected_root_epoch)
-        context = await self._require_retract_context(targets, root_id)
-        if len(targets) == 1:
-            facts = await self.read_versions(client_op_id)
-            if not facts.matches(client_op_id, expected_root_epoch, context.head):
-                raise WorkspaceManagerError("工作区读取结果已失效")
-            try:
-                selected = planner(
-                    facts, tuple((target.scope_id, target.base_commit) for target in targets)
-                )
-            except IncompleteHistoryError as exc:
-                raise WorkspaceManagerError(str(exc)) from exc
-            plan = await self._bind_selection(facts, selected, context)
-        else:
-            plan = await self._plan_retraction(
-                [target.scope_id for target in targets], context.order_pairs, context.retract_commit
-            )
+        facts = await self.read_versions(client_op_id)
+        if facts.request_id != client_op_id or facts.root_epoch != expected_root_epoch:
+            raise WorkspaceManagerError("工作区读取结果已失效")
+        context, selected = await self._require_retract_context(targets, root_id, facts, planner)
+        plan = await self._bind_selection(facts, selected, context)
         return await self._apply_retraction(
             context,
             plan,
@@ -412,10 +376,7 @@ class WorkspaceManager:
         context: _RetractionContext,
     ) -> _RetractionPlan:
         """检查策略不能重用旧结果、越过资源边界或用不同版本替代已封存成果。"""
-        if (
-            not facts.matches(selected.request_id, selected.expected_epoch, selected.expected_head)
-            or selected.restore != context.retract_commit
-        ):
+        if not facts.matches(selected.request_id, selected.expected_epoch, selected.expected_head):
             raise WorkspaceManagerError("撤回计划与当前工作区版本不符")
         seen: set[str] = set()
         invalidated = []
@@ -440,6 +401,13 @@ class WorkspaceManager:
                 raise WorkspaceManagerError(f"重放来源不匹配：{source.scope_id}")
             seen.add(source.scope_id)
             preserved.append(ReplayStep(source.scope_id, source.base, source.source))
+        removed = set(facts.history[facts.history.index(selected.restore) + 1 :])
+        removed_writers = {item.scope_id for item in facts.publications if item.version in removed}
+        if any(
+            writer.settled and writer.scope_id in removed_writers and writer.scope_id not in seen
+            for writer in facts.writers
+        ):
+            raise WorkspaceManagerError("应用计划遗漏已发布成果")
         return _RetractionPlan(invalidated, preserved, facts)
 
     async def commit_scope_terminal(self, scope_id: str) -> tuple[str, str]:
@@ -950,47 +918,41 @@ class WorkspaceManager:
         )
 
     async def _require_retract_context(
-        self, targets: Sequence[RetractTarget], root_id: str
-    ) -> _RetractionContext:
-        """回退校验（全部只读）：解析线事实、核对根检出干净、逐目标校验并定回退点。"""
-        current_head = await self._backend.current_head()
+        self,
+        targets: Sequence[RetractTarget],
+        root_id: str,
+        facts: WorkspaceVersions,
+        planner: RetractionPlanner,
+    ) -> tuple[_RetractionContext, RetractionPlan]:
+        """全部目标先验明，之后才向策略请求一次计划。"""
+        current_head = facts.head
         if current_head is None:
             raise WorkspaceManagerError("集成线引用缺失，无法回退")
-        # 线事实一次解析共享：集成序（含各作用域的集成提交）与首父链
-        order_pairs = await self._coordinator.line_integration_order(current_head)
-        line_chain = await self._coordinator.first_parent_commits(current_head)
-        line_integrated_scopes = {scope_id for scope_id, _commit in order_pairs}
+        line_chain = set(facts.history)
+        published = {item.scope_id for item in facts.publications}
         root = await self._require_scope(root_id)
-        root_checkout = self._target_for(root).path
-        await self._require_root_checkout_clean(root_checkout)
+        checkout = self._target_for(root).path
+        await self._require_root_checkout_clean(checkout)
         for target in targets:
-            await self._validate_retract_target(
-                target, current_head, line_chain, line_integrated_scopes
-            )
-        return _RetractionContext(
+            await self._validate_retract_target(target, current_head, line_chain, published)
+        pairs = tuple((target.scope_id, target.base_commit) for target in targets)
+        try:
+            selected = planner(facts, pairs)
+        except IncompleteHistoryError as exc:
+            raise WorkspaceManagerError(str(exc)) from exc
+        allowed = {base for scope, base in pairs if scope in published} or {current_head}
+        if selected.restore not in allowed or not allowed.issubset(
+            facts.history[facts.history.index(selected.restore) :]
+        ):
+            raise WorkspaceManagerError("恢复点未覆盖全部撤回目标")
+        context = _RetractionContext(
             root=root,
             head=current_head,
-            checkout=root_checkout,
-            order_pairs=order_pairs,
-            canonical_targets=sorted([target.scope_id, target.base_commit] for target in targets),
-            retract_commit=await self._resolve_retract_commit(
-                targets, line_integrated_scopes, current_head
-            ),
+            checkout=checkout,
+            canonical_targets=sorted([scope, base] for scope, base in pairs),
+            retract_commit=selected.restore,
         )
-
-    async def _resolve_retract_commit(
-        self, targets: Sequence[RetractTarget], integrated_scopes: set[str], current_head: str
-    ) -> str:
-        """回退点：线上有集成提交的各目标建区基线在首父链上的最早者；目标集全为空集成时即当前头。"""
-        retract_bases = [
-            target.base_commit for target in targets if target.scope_id in integrated_scopes
-        ]
-        if not retract_bases:
-            return current_head
-        earliest = await self._coordinator.earliest_line_commit(current_head, retract_bases)
-        if earliest is None:
-            raise WorkspaceManagerError("撤回目标不在当前集成线上，无法定回退点")
-        return earliest
+        return context, selected
 
     async def _require_root_checkout_clean(self, checkout: Path) -> None:
         """根检出在集成线路径面上须无未提交变化，否则拒绝回退。"""
@@ -1053,16 +1015,13 @@ class WorkspaceManager:
     ) -> IntegrationLineRetracted:
         """根闸门内执行回退：复核后落意图，构造新线并推进引用与根检出，推进根代次，废弃失效集后收尾。"""
         async with AsyncExitStack() as gates:
-            if plan.versions is not None:
-                for writer in plan.invalidated:
-                    for child in reversed(await self._tree.list_descendants(writer.scope_id)):
-                        if child.state in (ScopeState.ACTIVE, ScopeState.AWAITING_INTEGRATION):
-                            await gates.enter_async_context(self._quiesced(child.scope_id))
-                    await gates.enter_async_context(self._quiesced(writer.scope_id))
+            for writer in plan.invalidated:
+                for child in reversed(await self._tree.list_descendants(writer.scope_id)):
+                    if child.state in (ScopeState.ACTIVE, ScopeState.AWAITING_INTEGRATION):
+                        await gates.enter_async_context(self._quiesced(child.scope_id))
+                await gates.enter_async_context(self._quiesced(writer.scope_id))
             await gates.enter_async_context(self._quiesced(context.root.scope_id))
-            if plan.versions is not None and plan.versions != await self.read_versions(
-                client_op_id
-            ):
+            if plan.versions != await self.read_versions(client_op_id):
                 raise WorkspaceManagerError("写者静止后工作区版本已变化")
             await self._recheck_in_gate(
                 context.checkout, head=context.head, expected_root_epoch=expected_root_epoch
@@ -1158,73 +1117,6 @@ class WorkspaceManager:
                 abandoned.append((item.scope_id, item.new_scope_epoch))
         return abandoned
 
-    async def _plan_retraction(
-        self,
-        target_scope_ids: Sequence[str],
-        order_pairs: Sequence[tuple[str, str]],
-        retract_commit: str,
-    ) -> _RetractionPlan:
-        """失效集计算（谱系判据）与保留者重放序解析。
-
-        谱系基准是各撤回目标的集成提交（其成果进入集成线的那个提交，自
-        线历史解析，同目标多次集成取最早），不是回退点——回退点只定线
-        回退到哪。已集成写者的建区基线祖先链含任一目标集成提交即失效重
-        跑；不含则保留，重放判据取其最晚一条集成提交（同目标多次集成、
-        回退点居中时最早一条不代表线上现状）——最晚集成提交严格晚于回
-        退点的按原集成序重放，其余（回退点之前的集成、线上无集成提交的
-        空集成）原样保留不重放；基于失效基线的活动写者一并废弃。
-        """
-        root_id = self._tree.root_scope_id or ""
-        target_set = set(target_scope_ids)
-        invalidated: list[ScopeRecord] = []
-        preserved: list[ReplayStep] = []
-        order = {scope_id: index for index, (scope_id, _commit) in enumerate(order_pairs)}
-        latest_integrations, pivots = _integration_facts(order_pairs, target_set)
-        for record in await self._tree.list_all_scopes():
-            if record.parent_scope_id != root_id or record.scope_id in target_set:
-                continue
-            if record.scope_kind is not ScopeKind.MAIN_WRITER:
-                continue
-            base = record.integration_base_commit or ""
-            consumed = bool(base) and await self._consumed_by_any_target(pivots.values(), base)
-            if consumed and record.state in _INVALIDATABLE_STATES:
-                invalidated.append(record)
-            elif record.state in _SETTLED_STATES:
-                # 保留者只需重放被回退撤下的集成：最晚集成提交不晚于
-                # 回退点的（历史原样在线）不重放；线上无集成提交的空
-                # 集成保留者原样保留
-                step = await self._retained_replay_step(record, latest_integrations, retract_commit)
-                if step is not None:
-                    preserved.append(step)
-        target_records = [await self._require_scope(scope_id) for scope_id in target_scope_ids]
-        preserved.sort(key=lambda step: order[step.scope_id])
-        return _RetractionPlan(
-            invalidated=[*target_records, *invalidated],
-            preserved=preserved,
-        )
-
-    async def _retained_replay_step(
-        self,
-        record: ScopeRecord,
-        latest_integrations: Mapping[str, str],
-        retract_commit: str,
-    ) -> ReplayStep | None:
-        """未被波及的已集成写者是否需要重放：线上无集成提交的核对确为空集成，最晚集成提交不晚于回退点的原样保留。"""
-        integration = latest_integrations.get(record.scope_id)
-        if integration is None:
-            await self._verify_empty_integration(record)
-            return None
-        if await self._coordinator.is_ancestor(integration, retract_commit):
-            return None
-        return await self._replay_step(record)
-
-    async def _consumed_by_any_target(self, pivots: Iterable[str], base_commit: str) -> bool:
-        """基线谱系是否含任一撤回目标的集成提交（谱系判据）。"""
-        for pivot in pivots:
-            if await self._coordinator.is_ancestor(pivot, base_commit):
-                return True
-        return False
-
     async def _verify_empty_integration(self, record: ScopeRecord) -> None:
         """核对线上无集成提交的作用域确为空集成。
 
@@ -1245,22 +1137,6 @@ class WorkspaceManager:
             raise WorkspaceManagerError(
                 f"线上无集成提交但作用域分支带集成路径变更：{record.scope_id}"
             )
-
-    async def _replay_step(self, record: ScopeRecord) -> ReplayStep:
-        """把一个保留写者解析为重放步：分支头存在且在册可解析。"""
-        if not record.workspace_ref:
-            raise WorkspaceManagerError(f"保留写者缺少工作区引用：{record.scope_id}")
-        head = await self._backend.source_head(record.workspace_ref)
-        if head is None:
-            _, branch = self._backend.locate(record.workspace_ref)
-            raise WorkspaceManagerError(
-                f"保留写者分支缺失，对不上账：{record.scope_id}（{branch}）"
-            )
-        return ReplayStep(
-            scope_id=record.scope_id,
-            base_commit=record.integration_base_commit or "",
-            head_commit=head,
-        )
 
     async def _replayed_abandonment(self, target: ScopeRecord) -> list[AbandonedScope]:
         """废弃请求重放的回执素材：目标与已废弃的后代各取当前代次。"""
@@ -1316,6 +1192,8 @@ class WorkspaceManager:
     async def _quiesced(self, scope_id: str) -> AsyncIterator[None]:
         """作用域闸门内的操作段：静止失败或需延迟时复位后上抛。"""
         for pending in await self._oplog.pending_operations():
+            if pending.op_kind == "retract_integration_line":
+                raise WorkspaceManagerError(f"撤回操作需先核实：{pending.client_op_id}")
             if pending.op_kind == "integrate_scope" and scope_id in (
                 pending.metadata.get("scope_id"),
                 pending.metadata.get("parent_scope_id"),

@@ -22,7 +22,6 @@ from typing import TYPE_CHECKING
 import pytest
 
 from packages.kernel.kernel_tests.workspace.test_retraction import _LineageSite
-from workflow_controller.core.workspace.manager import RetractTarget
 from workflow_controller.plugin._lineage import IncompleteHistoryError
 from workflow_controller.plugins.graph.driver.workspace_plan import GraphRollbackPlanner
 
@@ -58,27 +57,28 @@ async def _history(site: _LineageSite, scene: str) -> tuple[str, ...]:
 
 
 @pytest.mark.parametrize("scene", ["siblings", "downstream", "repeat", "empty", "batch"])
-async def test_compare_plans_without_publishing(tmp_path: Path, scene: str) -> None:
-    """同一历史上对照恢复点、失效顺序、保留来源，两个计算均不落盘。"""
+async def test_observed_plans_without_publishing(tmp_path: Path, scene: str) -> None:
+    """复用原实现对照过的恢复点、失效顺序与保留来源，计算全程不落盘。"""
     site = _LineageSite(tmp_path)
     names = await _history(site, scene)
     targets = tuple((name, site.bases[name]) for name in names)
     facts = await site.manager.read_versions("compare")
-    expected = await site.manager._require_retract_context(
-        [RetractTarget(*target) for target in targets],
-        site.orchestrator.root_scope_id,
-    )
-    original = await site.manager._plan_retraction(
-        names, expected.order_pairs, expected.retract_commit
-    )
     candidate = GraphRollbackPlanner()(facts, targets)
-    assert candidate.restore == expected.retract_commit
-    assert candidate.invalidated == tuple(
-        (item.scope_id, item.scope_epoch) for item in original.invalidated
-    )
-    assert [(item.scope_id, item.base, item.source) for item in candidate.replay] == [
-        (item.scope_id, item.base_commit, item.head_commit) for item in original.preserved
-    ]
+    assert candidate.restore == site.bases["a"]
+    dependent = scene in ("downstream", "batch")
+    expected = ("a", "b", "d") if dependent else ("a", "d")
+    if scene == "empty":
+        # E 虽然没有发布文件，但其创建基线包含 A。
+        expected = ("a", "e", "d")
+    assert candidate.invalidated == tuple((name, 1) for name in expected)
+    if dependent:
+        assert candidate.replay == ()
+    else:
+        writer = facts.writer("b")
+        assert writer and writer.source
+        assert [(item.scope_id, item.base, item.source) for item in candidate.replay] == [
+            ("b", site.bases["b"], writer.source)
+        ]
     assert facts == await site.manager.read_versions("compare")
     with pytest.raises(IncompleteHistoryError):
         GraphRollbackPlanner()(replace(facts, history=()), targets)
