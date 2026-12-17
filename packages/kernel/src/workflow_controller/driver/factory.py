@@ -16,10 +16,18 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
+import shutil
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
+from workflow_controller.driver.registry import AgentFactory, AgentRegistry
+
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from workflow_controller.driver.protocol import Driver
     from workflow_controller.driver.provider_env_builder import ProviderEnvBuilder
 
@@ -46,18 +54,9 @@ def resolve_runtime(runtime: str | None = None, *, default: str | None = None) -
 
 def get_provider_env_builder(runtime: str) -> ProviderEnvBuilder:
     """Get the driver's policy for an already resolved runtime without creating a driver."""
-    if runtime == "codex_cli":
-        from workflow_controller.driver.codex_cli import CodexCLIDriver
-
-        return CodexCLIDriver.provider_env_builder
-    if runtime == "opencode":
-        from workflow_controller.driver.opencode import OpenCodeDriver
-
-        return OpenCodeDriver.provider_env_builder
-    if runtime == "dsh":
-        from workflow_controller.driver.dsh import DshDriver
-
-        return DshDriver.provider_env_builder
+    override = active_registry().environment(runtime)
+    if override is not None:
+        return override
     from workflow_controller.driver.protocol import Driver
 
     return Driver.provider_env_builder
@@ -83,35 +82,117 @@ def create_driver(
     cli_wrapper = kwargs.pop("cli_wrapper", "")
     if cli_wrapper not in ("", "cpx"):
         raise ValueError(f"Unsupported CLI wrapper: {cli_wrapper!r}")
-    if resolved in ("claude_sdk", "claude_code"):
-        from workflow_controller.driver.claude_sdk import ClaudeSDKDriver
-
-        return ClaudeSDKDriver(**kwargs)
-    if resolved == "claude_cli":
-        from workflow_controller.driver.claude_cli import ClaudeCLIDriver
-
-        if cli_wrapper == "cpx":
-            kwargs["command_prefix"] = ["cpx"]
-        return ClaudeCLIDriver(for_provider_probe=for_provider_probe, **kwargs)
-    if resolved == "opencode":
-        from workflow_controller.driver.opencode import OpenCodeDriver
-
-        if cli_wrapper == "cpx":
-            kwargs["command_prefix"] = ["cpx"]
-        return OpenCodeDriver(**kwargs)
-    if resolved == "codex_cli":
-        from workflow_controller.driver.codex_cli import CodexCLIDriver
-
-        if cli_wrapper == "cpx":
-            kwargs["command_prefix"] = ["cpx"]
-        return CodexCLIDriver(**kwargs)
-    if resolved == "dsh":
-        if cli_wrapper:
-            raise ValueError("dsh does not support cli_wrapper")
-        from workflow_controller.driver.dsh import DshDriver
-
-        return DshDriver(**kwargs)
-    raise ValueError(
-        f"Unknown runtime: {resolved!r}. Supported: claude_sdk, claude_code, claude_cli, "
-        "opencode, codex_cli, dsh"
+    return active_registry().create(
+        resolved, for_provider_probe=for_provider_probe, cli_wrapper=cli_wrapper, **kwargs
     )
+
+
+def _sdk(*, cli_wrapper: str, for_provider_probe: bool, **kwargs: Any) -> Driver:
+    """Keep wrapper and probe arguments out of the SDK constructor."""
+    from workflow_controller.driver.claude_sdk import ClaudeSDKDriver
+
+    return ClaudeSDKDriver(**kwargs)
+
+
+def _claude(*, cli_wrapper: str, **kwargs: Any) -> Driver:
+    """Only the Claude CLI receives the provider-probe option."""
+    from workflow_controller.driver.claude_cli import ClaudeCLIDriver
+
+    if cli_wrapper:
+        kwargs["command_prefix"] = [cli_wrapper]
+    return ClaudeCLIDriver(**kwargs)
+
+
+def _opencode(*, cli_wrapper: str, for_provider_probe: bool, **kwargs: Any) -> Driver:
+    """Construct OpenCode on demand."""
+    from workflow_controller.driver.opencode import OpenCodeDriver
+
+    if cli_wrapper:
+        kwargs["command_prefix"] = [cli_wrapper]
+    return OpenCodeDriver(**kwargs)
+
+
+def _codex(*, cli_wrapper: str, for_provider_probe: bool, **kwargs: Any) -> Driver:
+    """Construct Codex on demand."""
+    from workflow_controller.driver.codex_cli import CodexCLIDriver
+
+    if cli_wrapper:
+        kwargs["command_prefix"] = [cli_wrapper]
+    return CodexCLIDriver(**kwargs)
+
+
+def _dsh(*, cli_wrapper: str, for_provider_probe: bool, **kwargs: Any) -> Driver:
+    """Reject unsupported options before loading the optional driver."""
+    if cli_wrapper:
+        raise ValueError("dsh does not support cli_wrapper")
+    from workflow_controller.driver.dsh import DshDriver
+
+    return DshDriver(**kwargs)
+
+
+def _opencode_env() -> ProviderEnvBuilder:
+    """Load the OpenCode environment policy without creating a driver."""
+    from workflow_controller.driver.opencode import OpenCodeDriver
+
+    return OpenCodeDriver.provider_env_builder
+
+
+def _codex_env() -> ProviderEnvBuilder:
+    """Load the Codex environment policy without creating a driver."""
+    from workflow_controller.driver.codex_cli import CodexCLIDriver
+
+    return CodexCLIDriver.provider_env_builder
+
+
+def _dsh_env() -> ProviderEnvBuilder:
+    """Load the DSH environment policy without creating a driver."""
+    from workflow_controller.driver.dsh import DshDriver
+
+    return DshDriver.provider_env_builder
+
+
+_DEFAULT_REGISTRY = AgentRegistry(
+    [
+        AgentFactory(
+            "claude_sdk",
+            _sdk,
+            aliases=("claude_code",),
+            probe=lambda: importlib.util.find_spec("claude_agent_sdk") is not None,
+        ),
+        AgentFactory("claude_cli", _claude, probe=lambda: shutil.which("claude") is not None),
+        AgentFactory(
+            "opencode",
+            _opencode,
+            probe=lambda: shutil.which("opencode") is not None,
+            environment=_opencode_env,
+        ),
+        AgentFactory(
+            "codex_cli",
+            _codex,
+            probe=lambda: shutil.which("codex") is not None,
+            environment=_codex_env,
+        ),
+        AgentFactory(
+            "dsh",
+            _dsh,
+            probe=lambda: shutil.which(os.environ.get("DSH_BIN") or "dsh") is not None,
+            environment=_dsh_env,
+        ),
+    ]
+)
+_registry = ContextVar("agent_registry", default=_DEFAULT_REGISTRY)
+
+
+def active_registry() -> AgentRegistry:
+    """Select the host manifest for this execution context."""
+    return _registry.get()
+
+
+@contextmanager
+def using_registry(registry: AgentRegistry) -> Iterator[None]:
+    """Inject a trusted manifest for the current task and its children."""
+    token = _registry.set(registry)
+    try:
+        yield
+    finally:
+        _registry.reset(token)
