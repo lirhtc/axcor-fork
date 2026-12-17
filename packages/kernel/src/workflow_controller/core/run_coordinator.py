@@ -78,6 +78,7 @@ from workflow_controller.core.status_maps import (
     implicit_projection_status,
     next_pause_gear,
 )
+from workflow_controller.core.workflow_application import WorkflowController
 from workflow_controller.core.workflow_controls import WorkflowControls
 from workflow_controller.core.workflow_store import read_workflow_view
 from workflow_controller.core.workspace import ScopeKind, ScopeState
@@ -542,6 +543,7 @@ class RunCoordinator:
         self._workflows = self._host.workflows
         self._programs: ProgramStore = FileProgramStore(self.run_data_root, ProgramPackager())
         self.groups = ResourceGroupManager(run_store)
+        self._application = WorkflowController(run_store, self._driver_factories, self._spawn)
         self._group_control = _GroupControlEngine(self)
         self._workflow_controls = WorkflowControls(
             self, self._group_control, lambda: STOP_DRAIN_TIMEOUT_S
@@ -596,11 +598,7 @@ class RunCoordinator:
 
         mint 后任一步失败立即 finish(failed)，不留 pending 残行。
         """
-        run, fmt, driver = await _rc_helpers.prepare_workflow_run(
-            self._run_store, self._driver_factories, self._freeze_program, config, program_path
-        )
-        self._spawn(run.run_id, fmt, driver, max_parallel=config.max_parallel)
-        return await self.get_run(run.run_id)
+        return await self._application.start(config, program_path, self._freeze_program)
 
     async def create_run(
         self, label: str, *, work_dir: str | None = None, max_parallel: int | None = None

@@ -810,6 +810,33 @@ class RunStore:
             finally:
                 conn.close()
 
+    async def reserve_workflow(
+        self,
+        creation_key: str,
+        program_ref: str,
+        fmt: str,
+        *,
+        labels: dict[str, str],
+        params: dict[str, str],
+        work_dir: str | None,
+        max_parallel: int | None,
+    ) -> RunRecord:
+        """用既定的组标识插入一次，重复者只可查询现有绑定。"""
+        if len(creation_key) != 12 or any(c not in "0123456789abcdef" for c in creation_key):
+            raise ValueError("invalid workflow creation key")
+        return await asyncio.to_thread(
+            self._create_locked,
+            program_ref,
+            fmt,
+            labels,
+            params,
+            RunStatus.PENDING,
+            RunKind.WORKFLOW,
+            work_dir,
+            max_parallel,
+            creation_key,
+        )
+
     def _create_locked(
         self,
         program_ref: str,
@@ -820,6 +847,7 @@ class RunStore:
         kind: str = RunKind.WORKFLOW,
         work_dir: str | None = None,
         max_parallel: int | None = None,
+        creation_key: str | None = None,
     ) -> RunRecord:
         if status not in NON_TERMINAL_STATUSES:
             raise ValueError(
@@ -829,7 +857,7 @@ class RunStore:
             raise ValueError(f"kind 只能是 {'/'.join(k.value for k in RunKind)}，收到：{kind!r}")
         validate_kind_format(str(kind), fmt)
         rec = RunRecord(
-            run_id=uuid.uuid4().hex[:12],
+            run_id=creation_key or uuid.uuid4().hex[:12],
             program_ref=program_ref,
             format=fmt,
             status=str(status),

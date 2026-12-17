@@ -1,0 +1,97 @@
+# Copyright (c) 2026 Workflow Controller Contributors
+#
+# Licensed under the MIT License (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://opensource.org/licenses/MIT
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""应用层拥有格式选择、程序打包和启动顺序。"""
+
+from __future__ import annotations
+
+import uuid
+from pathlib import Path
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any
+
+from workflow_controller.core.runs import RunStatus
+from workflow_controller.plugin.run_driver import RunOccupiedError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    from workflow_controller.core.run_coordinator_helpers import RunConfig
+    from workflow_controller.core.runs import RunRecord, RunStore
+    from workflow_controller.plugin.run_driver import RunDriver, RunDriverFactory
+
+
+class WorkflowController:
+    """默认应用只使用启动时允许的工厂。"""
+
+    def __init__(
+        self, store: RunStore, factories: Mapping[str, RunDriverFactory], spawn: Callable[..., Any]
+    ) -> None:
+        self.store = store
+        self.formats = MappingProxyType(dict(factories))
+        self.spawn = spawn
+
+    async def start(
+        self, config: RunConfig, program_path: Path | str, freeze: Callable[[str, Path], Path]
+    ) -> RunRecord:
+        """组与程序绑定成功后才触发原来的运行任务。"""
+        run, fmt, driver = await prepare_workflow_run(
+            self.store, self.formats, freeze, config, program_path
+        )
+        self.spawn(run.run_id, fmt, driver, max_parallel=config.max_parallel)
+        return await self.store.get(run.run_id)
+
+
+async def prepare_workflow_run(
+    run_store: RunStore,
+    driver_factories: Mapping[str, RunDriverFactory],
+    freeze_fn: Callable[[str, Path], Path],
+    config: RunConfig,
+    program_path: Path | str,
+) -> tuple[RunRecord, str, RunDriver]:
+    """启动 workflow run 的记录段：查工厂 → mint(pending) → 冻结程序 → 建驱动 → running。
+
+    mint 后任一步失败立即 finish(failed)，不留 pending 残行。
+    """
+    fmt = config.format or ""
+    factory = driver_factories.get(fmt)
+    if factory is None:
+        registered = ", ".join(sorted(driver_factories)) or "无"
+        raise ValueError(
+            f"格式 {fmt} 没有驱动工厂（已登记：{registered}）——"
+            "工厂由插件经 get_run_driver_factories 登记"
+        )
+    program = Path(program_path)
+    params = dict(config.params)
+    run = await run_store.reserve_workflow(
+        uuid.uuid4().hex[:12],
+        config.program_ref,
+        fmt,
+        labels=dict(config.labels),
+        params=params,
+        work_dir=config.work_dir,
+        max_parallel=config.max_parallel,
+    )
+    try:
+        frozen = freeze_fn(run.run_id, program)
+        driver = factory.create(run, frozen, dict(config.params))
+        await run_store.update_status(run.run_id, RunStatus.RUNNING)
+    except RunOccupiedError as e:
+        # 占用拒绝不是启动崩溃：显式落占用原因，不贴 crash_during_start
+        await run_store.finish(run.run_id, RunStatus.FAILED, error=str(e))
+        raise
+    except Exception as e:
+        await run_store.finish(run.run_id, RunStatus.FAILED, error=f"crash_during_start: {e}")
+        raise
+    return run, fmt, driver

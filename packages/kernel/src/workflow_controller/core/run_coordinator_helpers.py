@@ -52,7 +52,6 @@ from workflow_controller.plugin.run_driver import (
     RestartSession,
     RunAction,
     RunNotification,
-    RunOccupiedError,
     RunSessionInfo,
     RunWorld,
     SessionActivated,
@@ -647,51 +646,6 @@ def bind_driver_checkpoint(
         asyncio.run_coroutine_threadsafe(commit_checkpoint(rt, action), loop).result()
 
     bind_checkpoint(emit_checkpoint)
-
-
-async def prepare_workflow_run(
-    run_store: RunStore,
-    driver_factories: Mapping[str, RunDriverFactory],
-    freeze_fn: Callable[[str, Path], Path],
-    config: RunConfig,
-    program_path: Path | str,
-) -> tuple[RunRecord, str, RunDriver]:
-    """启动 workflow run 的记录段：查工厂 → mint(pending) → 冻结程序 → 建驱动 → running。
-
-    mint 后任一步失败立即 finish(failed)，不留 pending 残行。
-    """
-    fmt = config.format or ""
-    factory = driver_factories.get(fmt)
-    if factory is None:
-        registered = ", ".join(sorted(driver_factories)) or "无"
-        raise ValueError(
-            f"格式 {fmt} 没有驱动工厂（已登记：{registered}）——"
-            "工厂由插件经 get_run_driver_factories 登记"
-        )
-    program = Path(program_path)
-    params = dict(config.params)
-    run = await run_store.create(
-        config.program_ref,
-        fmt,
-        labels=dict(config.labels),
-        params=params,
-        status=RunStatus.PENDING,
-        kind=RunKind.WORKFLOW,
-        work_dir=config.work_dir,
-        max_parallel=config.max_parallel,
-    )
-    try:
-        frozen = freeze_fn(run.run_id, program)
-        driver = factory.create(run, frozen, dict(config.params))
-        await run_store.update_status(run.run_id, RunStatus.RUNNING)
-    except RunOccupiedError as e:
-        # 占用拒绝不是启动崩溃：显式落占用原因，不贴 crash_during_start
-        await run_store.finish(run.run_id, RunStatus.FAILED, error=str(e))
-        raise
-    except Exception as e:
-        await run_store.finish(run.run_id, RunStatus.FAILED, error=f"crash_during_start: {e}")
-        raise
-    return run, fmt, driver
 
 
 async def restore_workflow_driver(
