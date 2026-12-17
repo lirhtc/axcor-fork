@@ -293,6 +293,33 @@ class EventStore:
         """批量写 run 键事件（单事务多行；进程输出按读块聚合的落库通道）。"""
         await asyncio.to_thread(self._store_run_events_batch_locked, run_id, events, context)
 
+    @staticmethod
+    def _find_exit(conn: sqlite3.Connection, run_id: str, proc_id: str) -> tuple | None:
+        """兼容旧行，重复记录以第一条为准。"""
+        return conn.execute(
+            "SELECT id,run_id,context,timestamp,event_type,data FROM run_events"
+            " WHERE run_id=? AND event_type='process_exit'"
+            " AND CASE WHEN json_valid(data) THEN json_extract(data,'$.proc_id') END=?"
+            " ORDER BY id LIMIT 1",
+            (run_id, proc_id),
+        ).fetchone()
+
+    def last_process_number(self) -> int:
+        """进程序号跨服务重建延续，避免把新 p1 误认为上次的退出。"""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT MAX(CAST(substr(json_extract(data,'$.proc_id'),2) AS INTEGER)) "
+                "FROM run_events WHERE event_type IN ('process_exit','process_output') "
+                "AND json_valid(data)"
+            ).fetchone()
+        return max(0, row[0] or 0)
+
+    def process_exit(self, run_id: str, proc_id: str) -> dict[str, Any] | None:
+        """只返回已经提交的退出结果，恢复时不触发订阅者。"""
+        with self._connect() as conn:
+            row = self._find_exit(conn, run_id, proc_id)
+        return self._row_to_run_event(row) if row is not None else None
+
     def get_run_events_sync(
         self, run_id: str, since_id: int = 0, limit: int | None = None
     ) -> list[dict[str, Any]]:
@@ -742,6 +769,10 @@ class EventStore:
         timestamp: datetime | None,
     ) -> None:
         with self._lock, self._connect_write() as conn:
+            if self._et_str(event_type) == "process_exit" and data.get("proc_id"):
+                conn.execute("BEGIN IMMEDIATE")
+                if self._find_exit(conn, run_id, data["proc_id"]) is not None:
+                    return
             conn.execute(
                 "INSERT INTO run_events (run_id, context, timestamp, event_type, data)"
                 " VALUES (?, ?, ?, ?, ?)",

@@ -929,6 +929,7 @@ class RunCoordinator:
     async def recover_at_boot(self, *, skip: Collection[str] = ()) -> None:
         """boot 恢复对账入口（skip 按步名单跳过，启动路径排障用）。"""
         await self._discard_restored_terminal_sessions()
+        await self._host.recover_process_numbers()
         await self._recovery.recover_at_boot(skip=skip)
 
     # ── 驱动通道 ────────────────────────────────────────────────

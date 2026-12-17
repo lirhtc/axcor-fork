@@ -314,6 +314,21 @@ class RunHost:
         task.add_done_callback(functools.partial(self._drop_task, self._spawn_tasks, run_id))
         return proc_id
 
+    async def recover_process_numbers(self) -> None:
+        """旧公开 ID 沿用 p 加序号；新宿主跳过历史中已有的序号。"""
+        from workflow_controller.store.event_store import EventStore
+
+        if not self._run_store.db_path.exists():
+            return
+        try:
+            events = self._run_event_store()
+        except AttributeError:
+            return
+        if isinstance(events, EventStore):
+            last = await asyncio.to_thread(events.last_process_number)
+            if last:
+                self._proc_seq = itertools.count(max(next(self._proc_seq), last + 1))
+
     def forget_run(self, run_id: str) -> None:
         """登记已删除 run：残余输出采集不再对已删 run_id 落库。"""
         self._dead_runs.add(run_id)
