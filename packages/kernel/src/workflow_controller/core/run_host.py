@@ -348,6 +348,10 @@ class RunHost:
         ]
         await self._terminate(run_id, victims)
 
+    def resources_quiet(self, run_id: str) -> bool:
+        births = self._supervised.get(run_id, ())
+        return self.processes_quiet(run_id) and all(task.done() for task in births)
+
     def processes_quiet(self, run_id: str) -> bool:
         return not self.process_manager.pending(run_id) and all(
             entry.returncode is not None for entry in self._processes.get(run_id, {}).values()

@@ -78,6 +78,7 @@ from workflow_controller.core.status_maps import (
     implicit_projection_status,
     next_pause_gear,
 )
+from workflow_controller.core.workflow_controls import WorkflowControls
 from workflow_controller.core.workflow_store import read_workflow_view
 from workflow_controller.core.workspace import ScopeKind, ScopeState
 from workflow_controller.core.workspace.actions import (
@@ -185,25 +186,6 @@ class _GroupControlEngine:
     def __init__(self, coordinator: RunCoordinator) -> None:
         self._coord = coordinator
 
-    async def pause_run(self, run_id: str) -> RunRecord:
-        """手动暂停：置档→排空在途出生→挂起在跑 session（记组暂停账）→投受理
-        回执（manual）→杀 run 键在途进程。
-
-        回执必须先于杀入队：被杀回执若先到，驱动尚未记下暂停语境，会把
-        被杀照真失败结算（「暂停变失败」）。manual 即「宿主已杀在途」，
-        驱动据此把被杀回执照暂停终止入账。
-        """
-        coord = self._coord
-        done, rt, _ = await self._begin_pause(run_id, "pause_run")
-        if done is not None:
-            return done
-        await self._suspend_sessions(run_id)
-        self._emit_paused(run_id, rt, {"reason": "manual"})
-        # 终止不是挂起：暂停窗 run 键进程零存活（先排空在途 spawn 再按注册表杀）
-        await coord.drain_run_process_spawns(run_id, STOP_DRAIN_TIMEOUT_S)
-        await coord.kill_run_processes(run_id)
-        return await self._gated_run(run_id)
-
     async def driver_pause_run(self, run_id: str, reason: str) -> RunRecord:
         """驱动自暂停受理（不杀在途）：置档→排空在途出生→记组暂停账（不挂
         起 session）→投受理回执（带驱动原 reason，不带 manual）。
@@ -213,13 +195,13 @@ class _GroupControlEngine:
         超时，照常结算。auth 保持档不记成员账：该档恢复直落 running、不
         经 resume_run，'run' 账无清理通路，记了必成与事实的漂移残留。
         """
-        done, rt, pause_reason = await self._begin_pause(run_id, "driver_pause")
+        done, rt, pause_reason = await self.begin_pause(run_id, "driver_pause")
         if done is not None:
             return done
         if pause_reason != "auth":
             await self._mark_all_sessions_paused_by_run(run_id)
-        self._emit_paused(run_id, rt, {"reason": reason})
-        return await self._gated_run(run_id)
+        self.emit_paused(run_id, rt, {"reason": reason})
+        return await self.gated_run(run_id)
 
     async def resume_run(self, run_id: str, payload: Mapping[str, Any] | None = None) -> RunRecord:
         """恢复：仅受理用户档（auth 档未恢复时拒绝）；挂起过的 session 恢复、组暂停账全量清。
@@ -229,7 +211,7 @@ class _GroupControlEngine:
         仅清账——组暂停窗已结束，残留会让「组暂停压住」与事实漂移。
         """
         coord = self._coord
-        run = await self._gated_run(run_id)
+        run = await self.gated_run(run_id)
         if run.status in TERMINAL_STATUSES:
             return run  # 终态重复控制 = no-op
         status, reason = next_pause_gear("resume_run", run.status, run.pause_reason)
@@ -254,7 +236,7 @@ class _GroupControlEngine:
     async def stop_run(self, run_id: str) -> RunRecord:
         """终态控制：受理即取得终态裁决权；run 任务收尾轮后统一走终态序列。"""
         coord = self._coord
-        run = await self._gated_run(run_id)
+        run = await self.gated_run(run_id)
         if run.status in TERMINAL_STATUSES:
             return run  # 查账 no-op（驱动裁决先落账的同款受理）
         # 受理标记先置位（本段无 await）：mint→spawn 窗口内受理的 stop 不再拉起。
@@ -300,7 +282,7 @@ class _GroupControlEngine:
                 {"message": message},
             )
 
-    async def _gated_run(self, run_id: str) -> RunRecord:
+    async def gated_run(self, run_id: str) -> RunRecord:
         """组控受理门：查账并拒绝 implicit run（状态=成员投影，无独立控制）。"""
         run = await self._coord.get_run(run_id)
         if run.kind == RunKind.IMPLICIT:
@@ -316,7 +298,7 @@ class _GroupControlEngine:
             with contextlib.suppress(BaseException):
                 await task
 
-    async def _begin_pause(
+    async def begin_pause(
         self, run_id: str, writer: str
     ) -> tuple[RunRecord | None, RunRuntime | None, str | None]:
         """暂停受理公共骨架：终态门→落档→排空在途出生。
@@ -325,7 +307,7 @@ class _GroupControlEngine:
         控制，调用方照 no-op 返回。
         """
         coord = self._coord
-        run = await self._gated_run(run_id)
+        run = await self.gated_run(run_id)
         if run.status in TERMINAL_STATUSES:
             return run, None, run.pause_reason
         status, pause_reason = next_pause_gear(writer, run.status, run.pause_reason)
@@ -345,7 +327,7 @@ class _GroupControlEngine:
         with contextlib.suppress(Exception):
             await self._coord.set_session_paused_by(run_id, session_id, "run")
 
-    async def _suspend_sessions(self, run_id: str) -> None:
+    async def suspend_sessions(self, run_id: str) -> None:
         """挂起在跑 session 并记组暂停账；挂起失败的跳过（记账与挂起同体）。"""
         coord = self._coord
         for sid in await self._pausable_session_ids(run_id):
@@ -361,7 +343,7 @@ class _GroupControlEngine:
         for sid in await self._pausable_session_ids(run_id):
             await self._mark_session_paused_by_run(run_id, sid)
 
-    def _emit_paused(
+    def emit_paused(
         self, run_id: str, rt: RunRuntime | None, payload: dict[str, str] | None
     ) -> None:
         """受理回执 PAUSED 入队（payload reason 表宿主杀在途与否）。"""
@@ -590,6 +572,9 @@ class RunCoordinator:
         self._programs: ProgramStore = FileProgramStore(self.run_data_root, ProgramPackager())
         self.groups = ResourceGroupManager(run_store)
         self._group_control = _GroupControlEngine(self)
+        self._workflow_controls = WorkflowControls(
+            self, self._group_control, lambda: STOP_DRAIN_TIMEOUT_S
+        )
         self._admission = _AdmissionGate(self)
         self._terminal = _TerminalSequencer(self, self._host)
         self._recovery = _RecoveryService(
@@ -721,7 +706,7 @@ class RunCoordinator:
 
     async def pause_run(self, run_id: str) -> RunRecord:
         """暂停 run（经组控引擎）。"""
-        return await self._group_control.pause_run(run_id)
+        return await self._workflow_controls.pause(run_id)
 
     async def resume_run(self, run_id: str, payload: Mapping[str, Any] | None = None) -> RunRecord:
         """恢复 run（经组控引擎）；payload 随 RESUMED 通知透传给驱动。"""
@@ -805,6 +790,8 @@ class RunCoordinator:
             run = await self._run_store.get(run_id)
         if run is not None:
             await self._halt_run_activities(run)
+        if not self.resources_quiet(run_id):
+            raise RuntimeError(f"run {run_id} 有尚未退出的资源，暂不能删除目录")
         # 删除抑制前置于事务：级联提交后仍在收尾的输出采集不得对已删
         # run_id 复活孤儿行
         self._host.forget_run(run_id)
@@ -1033,6 +1020,10 @@ class RunCoordinator:
     async def inject_session_prompt(self, session_id: str, prompt: str) -> None:
         """向成员 session 注入 prompt。"""
         await self._orch.inject_prompt(session_id, prompt)
+
+    def resources_quiet(self, run_id: str) -> bool:
+        """仅检查尚未完成的派发和脚本，独立于业务暂停状态。"""
+        return self._host.resources_quiet(run_id)
 
     async def kill_run_processes(self, run_id: str) -> None:
         """杀 run 键全部进程。"""
@@ -1377,9 +1368,20 @@ class RunCoordinator:
         pause_reason: str | None,
     ) -> None:
         """档位落账 + 派生缓存同步（缓存先置使冻结即时生效，账面写失败回滚）。"""
-        await _rc_helpers.apply_pause_state_transition(
-            self._run_store, run_id, rt, status, pause_reason
-        )
+        was_open = self.groups.admission_open(run_id)
+        pause = status == RunStatus.PAUSED and pause_reason == "user"
+        if pause:
+            self.groups.pause_admission(run_id)
+        try:
+            await _rc_helpers.apply_pause_state_transition(
+                self._run_store, run_id, rt, status, pause_reason
+            )
+        except BaseException:
+            if was_open:
+                self.groups.open_admission(run_id)
+            raise
+        if not pause:
+            self.groups.open_admission(run_id)
 
     def _all_sessions_terminal(self, rt: RunRuntime) -> bool:
         """全员终态谓词：无在途/挂起且成员全终态；首轮后零成员（真空为真）防挂死。"""
@@ -1483,6 +1485,10 @@ class RunCoordinator:
             rt.paused = ledger.status == RunStatus.PAUSED
             rt.pause_reason = ledger.pause_reason
             rt.pause_acknowledged = rt.paused
+            if self._user_paused(rt):
+                self.groups.pause_admission(rt.run_id)
+            else:
+                self.groups.open_admission(rt.run_id)
 
     async def _finish_terminal_round(self, rt: RunRuntime) -> LoopState:
         """终态收尾轮：最终快照/投影落盘后交 DRAINING（迁移表送 EXITED）。"""
