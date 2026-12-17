@@ -17,9 +17,13 @@
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import AsyncMock
+
+import pytest
 
 from workflow_controller.config.settings import AppConfig, ReviewerConfig, SessionConfig
 from workflow_controller.core.orchestrator import Orchestrator
+from workflow_controller.core.runs import RunNotFoundError
 
 from ._runtime_helpers import BlockingLoop
 
@@ -86,3 +90,159 @@ async def test_stop_invalidates_resume_preparation(tmp_path, monkeypatch):
         await host.resume_session(session.id)
         assert host.has_running_runtime(session.id)
         await host.stop_session(session.id)
+
+
+async def test_cancelled_attach_drains_and_discards_on_second_cancel(tmp_path, monkeypatch):
+    """登记后挂靠被取消，第二次取消不能中断本轮收尾。"""
+    host = Orchestrator(
+        AppConfig(project_dir=str(tmp_path), reviewer=ReviewerConfig(enabled=False))
+    )
+    entered, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    seen = []
+
+    async def attach(session):
+        """挂靠时已能看到任务。"""
+        seen.append(session.id)
+        entered.set()
+        await asyncio.Future()
+
+    async def close(sid):
+        """收尾遇到第二次取消。"""
+        closing.set()
+        await release.wait()
+
+    monkeypatch.setattr(host, "_new_loop", lambda _: BlockingLoop())
+    monkeypatch.setattr(host, "_close_file_change_contexts", close)
+    host.register_post_attach_hook(attach)
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(
+            host.start_session_with_config(SessionConfig(name="worker", cwd=str(tmp_path)))
+        )
+        await entered.wait()
+        task.cancel("first")
+        await closing.wait()
+        task.cancel("second")
+        release.set()
+        with pytest.raises(asyncio.CancelledError, match="first"):
+            await task
+        (sid,) = seen
+        assert not host.has_running_runtime(sid)
+        assert host.pool.get(sid) is None
+        assert host.affiliation.resolve(sid) is None
+        assert host.event_router.get_session_sync(sid) is None
+
+
+async def test_failed_resume_releases_reviewer_and_keeps_pause(tmp_path, monkeypatch):
+    """已经写入恢复状态但循环接管失败，允许原会话再次恢复。"""
+    host = Orchestrator(
+        AppConfig(project_dir=str(tmp_path), reviewer=ReviewerConfig(enabled=False))
+    )
+    session = await host.pool.create(SessionConfig(name="worker", cwd=str(tmp_path)))
+    await host.pause_session(session.id)
+    reviewer = AsyncMock()
+
+    async def install(target):
+        """记录部分装配的资源。"""
+        host._session_reviewers[target.id] = reviewer
+
+    loop = BlockingLoop()
+    monkeypatch.setattr(loop, "take_over", AsyncMock(side_effect=ValueError("take over")))
+    with monkeypatch.context() as patch:
+        patch.setattr(host, "_ensure_session_reviewer", install)
+        patch.setattr(host, "_new_loop", lambda _: loop)
+        with pytest.raises(ValueError, match="take over"):
+            await host.resume_session(session.id)
+    reviewer.stop.assert_awaited_once()
+    assert not host._session_reviewers
+    assert not host.has_running_runtime(session.id)
+    assert host.is_resumable(session.id)
+    assert host.event_router.get_session_sync(session.id)["stop_reason"] == "user_pause"
+    monkeypatch.setattr(host, "_new_loop", lambda _: BlockingLoop())
+    await host.resume_session(session.id)
+    assert host.has_running_runtime(session.id)
+    await host.stop_session(session.id)
+
+
+async def test_delete_waits_for_exit_before_artifacts_and_pool(tmp_path, monkeypatch):
+    """排空超时时不清文件，退出后重试按原顺序清理。"""
+    from workflow_controller.api.session_api import SessionAPI
+    from workflow_controller.core import orchestrator
+
+    host = Orchestrator(
+        AppConfig(project_dir=str(tmp_path), reviewer=ReviewerConfig(enabled=False))
+    )
+    api = SessionAPI(host)
+    artifact = tmp_path / "stage.md"
+    artifact.write_text("test", encoding="utf-8")
+    release = asyncio.Event()
+    loop = BlockingLoop()
+    monkeypatch.setattr(loop, "run", release.wait)
+    monkeypatch.setattr(host, "_new_loop", lambda _: loop)
+    monkeypatch.setattr(orchestrator, "SESSION_DRAIN_TIMEOUT_S", 0.01)
+    session = await host.start_session_with_config(
+        SessionConfig(
+            name="worker", cwd=str(tmp_path), stages=[{"name": "stage", "artifact": "stage.md"}]
+        )
+    )
+    sid = session.id
+    task = host._loop_tasks[sid]
+    with pytest.raises(RuntimeError, match="did not drain"):
+        await api.delete(sid)
+    assert artifact.exists() and host.pool.get(sid) is session and not task.done()
+    release.set()
+    await asyncio.wait_for(task, 2)
+    order = []
+    emit = host.bus.emit
+
+    async def observe(event):
+        """通知发生在归属回收后，且其落库内容也须删除。"""
+        if event.event_type == "session_delete":
+            order.append((artifact.exists(), host.pool.get(sid), host.affiliation.resolve(sid)))
+        return await emit(event)
+
+    monkeypatch.setattr(host.bus, "emit", observe)
+    assert await api.delete(sid) == {"ok": True, "deleted_session_ids": [sid]}
+    assert order == [(False, None, None)]
+    assert host.event_router.get_session_sync(sid) is None
+    assert await host.event_router.get_events(sid) == []
+
+
+@pytest.mark.parametrize("stage", ["create", "record"])
+async def test_cancel_before_activation_reclaims_created_session(tmp_path, monkeypatch, stage):
+    """归属已提交、启动事件尚未写完时取消，回收池行、归属和隐式 Run。"""
+    host = Orchestrator(
+        AppConfig(project_dir=str(tmp_path), reviewer=ReviewerConfig(enabled=False))
+    )
+    created = host.affiliation.on_session_created
+    entered = asyncio.Event()
+    seen = []
+
+    async def on_created(session, config, **kwargs):
+        """把取消窗口固定在真实隐式归属已提交之后。"""
+        result = await created(session, config, **kwargs)
+        seen.append((session.id, session.run_id))
+        if stage == "create":
+            entered.set()
+            await asyncio.Future()
+        return result
+
+    async def record(event):
+        """保持启动记录写入未完成。"""
+        entered.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(host.affiliation, "on_session_created", on_created)
+    monkeypatch.setattr(host.event_router, "store", record)
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(
+            host.start_session_with_config(SessionConfig(name="worker", cwd=str(tmp_path)))
+        )
+        await entered.wait()
+        task.cancel("start")
+        with pytest.raises(asyncio.CancelledError, match="start"):
+            await task
+    ((sid, run_id),) = seen
+    assert host.pool.get(sid) is None and host.affiliation.resolve(sid) is None
+    assert host.event_router.get_session_sync(sid) is None
+    with pytest.raises(RunNotFoundError):
+        await host.run_store.get(run_id)

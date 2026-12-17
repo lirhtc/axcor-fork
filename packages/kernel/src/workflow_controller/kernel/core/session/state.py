@@ -71,6 +71,7 @@ class SessionControl:
         self.id = session_id
         self.control_lock = asyncio.Lock()
         self.generation = 0
+        self.deleting = False
         self._state: SessionState = SessionState.IDLE
         # 状态迁移钩子：任意 SessionState 变化时同步回调（发射方负责进总线）
         self._state_change_hook: Callable[[str, SessionState, SessionState], None] | None = None
@@ -291,6 +292,27 @@ class SessionControl:
         self.result = None
         self.active_seconds = 0.0
         self._active_since = None
+
+    def checkpoint(self) -> Callable[[], None]:
+        """仅在激活窗口暂存原执行段，失败且排空后恢复。"""
+        state, status, reason = self.state, self.loop_status, self.stop_reason
+        hold, result, last = self.loop_hold, self.result, self.last_stop_reason
+        paused, stopped, resume = self.pause_requested, self._stop_requested, self._resume_next
+        reprompt, elapsed = self._resume_reprompt, self.active_seconds
+
+        def restore() -> None:
+            """执行资源已释放，暂停时钟和原停止原因保持不变。"""
+            self.pause_requested, self._stop_requested, self._resume_next = paused, stopped, resume
+            if paused:
+                self.pause_event.clear()
+            else:
+                self.pause_event.set()
+            self._resume_reprompt, self.active_seconds = reprompt, elapsed
+            self.loop_hold, self.result, self.last_stop_reason = hold, result, last
+            self.loop_status, self.stop_reason = status, reason
+            self.state = state
+
+        return restore
 
     def restore_loop(self, state: str, status: str | None, reason: str | None) -> None:
         """进程重启后无存活循环，崩溃时正在执行的会话可继续。"""

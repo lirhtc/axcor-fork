@@ -37,7 +37,9 @@ class SessionPool:
         self._configs: dict[str, SessionConfig] = {}
         self._event_router: Any = None  # EventStoreRouter, set via set_event_router()
         # session 创建入口回调（run 归属铸造）：一切创建路径（含 import/重建旁路）都过这里
-        self._affiliation_hook: Callable[[Session, SessionConfig], Awaitable[None]] | None = None
+        self._affiliation_hook: Callable[[Session, SessionConfig, dict], Awaitable[bool]] | None = (
+            None
+        )
 
     @staticmethod
     def _roster_fields(session: Session) -> dict[str, Any]:
@@ -118,10 +120,17 @@ class SessionPool:
         if self._affiliation_hook is not None:
             try:
                 roster_persisted = await self._affiliation_hook(session, config, roster)
+            except asyncio.CancelledError:
+                self.remove(session.id)
+                raise
             except Exception:
                 logger.exception("run 归属铸造失败（session=%s）", session.id)
         if not roster_persisted:
-            await self._persist_session(session)
+            try:
+                await self._persist_session(session)
+            except asyncio.CancelledError:
+                self.remove(session.id)
+                raise
         return session
 
     def get(self, session_id: str) -> Session | None:

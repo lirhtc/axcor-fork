@@ -21,7 +21,7 @@ import logging
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine
+    from collections.abc import Awaitable, Callable, Coroutine, Iterable
 
     from workflow_controller.kernel.core.session.state import SessionControl
 
@@ -42,14 +42,93 @@ type Action = Callable[[], Awaitable[None]]
 type Spawn = Callable[[Coroutine[None, None, None], str], asyncio.Task[None]]
 
 
+def _consume_task_exceptions(tasks: Iterable[asyncio.Task[None]]) -> None:
+    """消费已完成 runtime task 的异常，避免事件循环关闭时重复告警。"""
+    for task in tasks:
+        if not task.cancelled():
+            task.exception()
+
+
+async def _drain_runtime_tasks(
+    tasks: Iterable[asyncio.Task[None]],
+    timeout: float,
+) -> set[asyncio.Task[None]]:
+    """有界等待 runtime task 并消费异常，返回仍未结束的 task。"""
+    task_set = set(tasks)
+    if not task_set:
+        return set()
+    done, pending = await asyncio.wait(task_set, timeout=timeout)
+    _consume_task_exceptions(done)
+    return pending
+
+
+async def reclaim_stranded_runtime_tasks(
+    pending: set[asyncio.Task[None]],
+    *,
+    drain_timeout_s: float,
+    cancel_drain_s: float,
+) -> None:
+    """强制停驱动后的有界回收：仍有 task 卡住则取消并短回收，无法终结时告警放行。"""
+    if not pending:
+        return
+    pending = await _drain_runtime_tasks(pending, drain_timeout_s)
+    if not pending:
+        return
+    logger.warning(
+        "%d runtime task(s) remained after %ss drain; cancelling",
+        len(pending),
+        drain_timeout_s,
+    )
+    for task in pending:
+        task.cancel()
+    pending = await _drain_runtime_tasks(pending, cancel_drain_s)
+    if pending:
+        logger.warning(
+            "%d runtime task(s) remained after cancellation and %ss drain; continuing shutdown",
+            len(pending),
+            cancel_drain_s,
+        )
+
+
+async def finish_rollback(action: Action) -> None:
+    """失败路径中，不让再次取消或清理错误替换原异常。"""
+    task = asyncio.ensure_future(action())
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+        except Exception:
+            break
+    if not task.cancelled() and task.exception() is not None:
+        logger.error("session rollback failed", exc_info=task.exception())
+
+
 class SessionRuntime[L: Loop]:
     """按会话持有循环和任务，只有注册时的任务能移除自己的资源。"""
 
     def __init__(self, spawn: Spawn) -> None:
         """复用宿主的任务跟踪和异常报告。"""
         self._spawn = spawn
+        self._closing = False
         self.loops: dict[str, L] = {}
         self.tasks: dict[str, asyncio.Task[None]] = {}
+
+    def open(self) -> None:
+        """宿主再次启动后允许新激活。"""
+        self._closing = False
+
+    async def shutdown(self, lock: asyncio.Lock, timeout: float) -> set[asyncio.Task[None]]:
+        """停止接入并给循环正常退出的时间，超时项由宿主停驱动后再回收。"""
+        async with lock:
+            self._closing = True
+            tasks = list(self.tasks.values())
+            for loop in list(self.loops.values()):
+                loop.request_stop()
+        pending = await _drain_runtime_tasks(tasks, timeout)
+        self.loops.clear()
+        self.tasks.clear()
+        return pending
 
     def running(self, sid: str) -> bool:
         """排空超时的任务仍占用执行权。"""
@@ -66,34 +145,50 @@ class SessionRuntime[L: Loop]:
         attach: Callable[[L], Awaitable[None]],
         close: Action,
         release: Action,
+        recover: Callable[[T], Awaitable[None]] | None = None,
     ) -> bool:
         """锁外准备；锁内接管、登记、挂靠和回执。停止使旧准备失效。"""
         sid = session.id
+        if self._closing or session.deleting:
+            return False
         generation = session.generation
         staged = await prepare()
         async with session.control_lock:
-            if session.generation != generation or self.running(sid):
+            if session.generation != generation or self.running(sid) or session.deleting:
                 return False
             task = None
+            restore = None
             try:
                 async with lock:
-                    session.generation += 1
+                    if self._closing or session.deleting or self.running(sid):
+                        return False
+                    if session.loop_status == "no":
+                        restore = session.checkpoint()
                     loop = await install(staged)
-                    task = self._spawn(
-                        self._run(sid, loop, lock, close, release),
-                        f"workflow-controller-session-{sid}",
-                    )
+                    runner = self._run(sid, loop, lock, close, release)
+                    try:
+                        task = self._spawn(runner, f"workflow-controller-session-{sid}")
+                    except BaseException:
+                        runner.close()
+                        raise
                     self.loops[sid] = loop
                     self.tasks[sid] = task
                     await attach(loop)
             except (Exception, asyncio.CancelledError):
                 # 全局锁已释放，允许任务的 finally 取锁收尾。
                 if task is None:
-                    await release()
+                    await finish_rollback(release)
                 else:
                     loop.request_stop()
-                    await asyncio.gather(task, return_exceptions=True)
+                    await finish_rollback(lambda: task)
+                if restore is not None:
+                    restore()
+                    if recover is not None:
+                        await finish_rollback(lambda: recover(staged))
                 raise
+            finally:
+                # 即使第一轮立即完成，重叠准备的请求也不得再次启动。
+                session.generation += 1
             return True
 
     async def _run(
@@ -160,4 +255,32 @@ class SessionRuntime[L: Loop]:
                 await change()
             finally:
                 drained = await drain()
+            if session.deleting and (not drained or self.running(session.id)):
+                raise RuntimeError(f"session {session.id} did not drain; deletion aborted")
             return drained
+
+
+async def delete_session[T](
+    session: SessionControl | None,
+    *,
+    stop: Action,
+    clean: Callable[[], T],
+    remove: Callable[[], object],
+    reclaim: Action,
+    notify: Callable[[T], Awaitable[None]],
+    erase: Callable[[], None],
+) -> None:
+    """停止后清理产物和池行；删除通知会落库，须在最后清事件之前发送。"""
+    if session is not None:
+        session.deleting = True
+    try:
+        await stop()
+        metadata = clean()
+        remove()
+    except BaseException:
+        if session is not None:
+            session.deleting = False
+        raise
+    await reclaim()
+    await notify(metadata)
+    erase()

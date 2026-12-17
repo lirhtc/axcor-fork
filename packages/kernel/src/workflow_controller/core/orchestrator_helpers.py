@@ -48,7 +48,7 @@ from workflow_controller.session.events import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable
+    from collections.abc import Awaitable, Callable
 
     from workflow_controller.config.settings import (
         AppConfig,
@@ -84,54 +84,6 @@ class _StagedActivation(NamedTuple):
     binding: SubscriptionBinding | None
     driver: Driver
     snapshots_changed: bool
-
-
-def _consume_task_exceptions(tasks: Iterable[asyncio.Task[None]]) -> None:
-    """消费已完成 runtime task 的异常，避免事件循环关闭时重复告警。"""
-    for task in tasks:
-        if not task.cancelled():
-            task.exception()
-
-
-async def _drain_runtime_tasks(
-    tasks: Iterable[asyncio.Task[None]],
-    timeout: float,
-) -> set[asyncio.Task[None]]:
-    """有界等待 runtime task 并消费异常，返回仍未结束的 task。"""
-    task_set = set(tasks)
-    if not task_set:
-        return set()
-    done, pending = await asyncio.wait(task_set, timeout=timeout)
-    _consume_task_exceptions(done)
-    return pending
-
-
-async def _reclaim_stranded_runtime_tasks(
-    pending: set[asyncio.Task[None]],
-    *,
-    drain_timeout_s: float,
-    cancel_drain_s: float,
-) -> None:
-    """强制停驱动后的有界回收：仍有 task 卡住则取消并短回收，无法终结时告警放行。"""
-    if not pending:
-        return
-    pending = await _drain_runtime_tasks(pending, drain_timeout_s)
-    if not pending:
-        return
-    logger.warning(
-        "%d runtime task(s) remained after %ss drain; cancelling",
-        len(pending),
-        drain_timeout_s,
-    )
-    for task in pending:
-        task.cancel()
-    pending = await _drain_runtime_tasks(pending, cancel_drain_s)
-    if pending:
-        logger.warning(
-            "%d runtime task(s) remained after cancellation and %ss drain; continuing shutdown",
-            len(pending),
-            cancel_drain_s,
-        )
 
 
 def _release_instance_lock(instance_lock_fd: int | None) -> None:
