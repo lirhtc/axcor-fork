@@ -42,6 +42,7 @@ from workflow_controller.core.checkpoints import (
     CheckpointTrigger,
     checkpoint_to_dict,
 )
+from workflow_controller.core.kernel_recovery import KernelRecovery
 from workflow_controller.core.program_packager import ProgramPackager
 from workflow_controller.core.program_store import FileProgramStore, ProgramStore
 from workflow_controller.core.resource_groups import ResourceGroupManager
@@ -459,6 +460,9 @@ class _RecoveryService:
             return
         if run.status in TERMINAL_STATUSES:
             return
+        resources = self._coord.resources.observations.get(run.run_id)
+        if resources is not None and (resources.managed or resources.blocked):
+            return
         if run.kind != RunKind.WORKFLOW:
             # 无驱动 run：按 ghost 名册事实重算状态（隐式投影/容器收尾）；
             # 状态重算就是无驱动 run 的恢复步，随 restore 步名一并跳过
@@ -545,6 +549,7 @@ class RunCoordinator:
         self._workflows = self._host.workflows
         self._programs: ProgramStore = FileProgramStore(self.run_data_root, ProgramPackager())
         self.groups = ResourceGroupManager(run_store)
+        self.resources = KernelRecovery(run_store)
         self._application = WorkflowController(run_store, self._driver_factories, self._spawn)
         self._group_control = _GroupControlEngine(self)
         self._workflow_controls = WorkflowControls(
@@ -612,6 +617,8 @@ class RunCoordinator:
 
         mint 后任一步失败立即 finish(failed)，不留 pending 残行。
         """
+        if self.resources.restoring:
+            raise RuntimeError("resource recovery in progress")
         return await self._application.start(config, program_path, self._freeze_program)
 
     async def create_run(
@@ -942,9 +949,34 @@ class RunCoordinator:
 
     async def recover_at_boot(self, *, skip: Collection[str] = ()) -> None:
         """boot 恢复对账入口（skip 按步名单跳过，启动路径排障用）。"""
+        await self.recover_resources()
         await self._discard_restored_terminal_sessions()
-        await self._host.recover_process_numbers()
         await self._recovery.recover_at_boot(skip=skip)
+
+    async def recover_resources(self) -> None:
+        """Recover resources alone, leaving all application drivers stopped."""
+        await self.resources.restore(self._restore_workspace)
+        await self._host.recover_process_numbers()
+        for run_id, facts in self.resources.observations.items():
+            if facts.managed or facts.blocked:
+                self.groups.pause_admission(run_id)
+
+    async def _restore_workspace(self, run: RunRecord) -> None:
+        """Repair a persisted tree without creating a fresh one or starting a driver."""
+        config = load_tree_config(run.work_dir, run.run_id)
+        if config is None or run.run_id in self._workspace_trees:
+            return
+        tree = WorkspaceTreeRuntime(
+            config,
+            run.run_id,
+            CheckpointStore(self._run_store.db_path),
+            drain_background_writers=self._workspace_drain_hook,
+        )
+        try:
+            if tree.repository.repo_dir.exists():
+                await tree.initialize()
+        finally:
+            tree.close()
 
     # ── 驱动通道 ────────────────────────────────────────────────
 

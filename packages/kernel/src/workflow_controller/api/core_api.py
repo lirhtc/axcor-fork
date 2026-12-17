@@ -34,6 +34,7 @@ from workflow_controller.api.run_api import RunAPI
 from workflow_controller.api.session_api import SessionAPI
 from workflow_controller.api.usage_api import UsageAPI
 from workflow_controller.api.watchdog_api import WatchdogAPI
+from workflow_controller.core.kernel_recovery import KernelRecovery
 from workflow_controller.core.orchestrator import InstanceAlreadyRunningError
 from workflow_controller.core.run_coordinator import RunCoordinator
 from workflow_controller.hooks.server import HookServerStartupError
@@ -154,7 +155,7 @@ async def boot(
         raise BootError(str(exc)) from exc
     try:
         # 先恢复会话归属，再装配并恢复 Run。会话列表为空时，归属恢复不修改持久化记录。
-        await orch.affiliation.recover_at_boot(orch.pool)
+        await KernelRecovery.restore_members(orch.affiliation, orch.pool)
         # 驱动工厂聚合一次冻结注入：工厂集在插件装载后不可变，重名注册在此 raise
         coordinator = RunCoordinator(
             orchestrator=orch,
