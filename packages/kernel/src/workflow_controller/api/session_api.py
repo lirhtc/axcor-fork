@@ -25,13 +25,18 @@ import logging
 import os
 import shutil
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO
 
 from workflow_controller.config.reviewer import resolve_reviewer_thinking
 from workflow_controller.config.settings import AppConfig, SessionConfig, SessionReviewerConfig
-from workflow_controller.core.runs import RunKind, RunNotFoundError
+from workflow_controller.core.use_cases.session_input import (
+    DirectWriteDeniedError,
+    DirectWritePolicy,
+    InjectPrompt,
+)
 from workflow_controller.driver.anthropic_http import AnthropicHttpClient
 from workflow_controller.driver.opencode import _resolve_opencode_db_path
 from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
@@ -54,6 +59,15 @@ class WorkflowSessionOperationError(ValueError):
         )
 
 
+@contextmanager
+def _map_direct_write_error() -> Iterator[None]:
+    """将应用层拒绝转换为原 Python API 异常。"""
+    try:
+        yield
+    except DirectWriteDeniedError as exc:
+        raise WorkflowSessionOperationError(exc.session_id, exc.run_id) from exc
+
+
 @dataclass
 class ReviewerStartOverrides:
     """start session 时 reviewer 相关的覆盖项；None 表示跟随项目/全局配置。"""
@@ -68,6 +82,8 @@ class ReviewerStartOverrides:
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from workflow_controller.core.orchestrator import Orchestrator
 
 
@@ -515,6 +531,13 @@ class SessionAPI:
     def __init__(self, orchestrator: Orchestrator, config_path: Path | None = None) -> None:
         self._orch = orchestrator
         self._config_path = config_path
+        self._direct_write = DirectWritePolicy(
+            resolve=lambda sid: orchestrator.affiliation.resolve(sid),
+            get_run=lambda rid: orchestrator.run_store.get(rid),
+        )
+        self._inject_prompt = InjectPrompt(
+            self._direct_write, lambda sid, text: orchestrator.inject_prompt(sid, text)
+        )
 
     @staticmethod
     def list_opencode_sessions(directory: str = "") -> list[dict[str, Any]]:
@@ -1071,8 +1094,8 @@ class SessionAPI:
 
     async def inject_prompt(self, session_id: str, text: str) -> None:
         """注入手动 prompt，同时记录 LOG_MANUAL 事件。"""
-        await self._assert_session_writable(session_id)
-        await self._orch.inject_prompt(session_id, text)
+        with _map_direct_write_error():
+            await self._inject_prompt(session_id, text)
 
     # ── opencode session import ─────────────────────────────────────────
 
@@ -1514,15 +1537,8 @@ class SessionAPI:
 
     async def _assert_session_writable(self, session_id: str) -> None:
         """单一写者守卫：workflow 成员拒绝直通并指路 run 面；其余成员零改动放行。"""
-        aff = self._orch.affiliation.resolve(session_id)
-        if aff is None:
-            return
-        try:
-            run = await self._orch.run_store.get(aff.run_id)
-        except RunNotFoundError:
-            return  # 记录已无此 run：无 run 平面可指路，按无归属直通
-        if run.kind == RunKind.WORKFLOW:
-            raise WorkflowSessionOperationError(session_id, aff.run_id)
+        with _map_direct_write_error():
+            await self._direct_write.check(session_id)
 
     def _session_birth_traceback(
         self, session_id: str, session: object | None
