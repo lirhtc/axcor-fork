@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 from jinja2 import BaseLoader, Environment, TemplateError, select_autoescape
 
 from workflow_controller.core.reviewer import NL_QUESTION_CORE_ZH, is_nl_question
+from workflow_controller.core.turn_policy import TurnAction, TurnPolicy
 from workflow_controller.session.events import (
     COMPLETED_STOP_REASONS,
     Event,
@@ -453,48 +454,24 @@ class SingleLoopEngine:
             await self._resume_after_auth_switch(session)
             return  # Continue to next iteration
 
-        # Run iteration gate FIRST — Force handoff 需要在 paused 状态下也能触发
-        if await self._run_iteration_gate(session, iteration):
+        policy = TurnPolicy(
+            gate=lambda: self._run_iteration_gate(session, iteration),
+            question=lambda: self._wait_if_unanswered_question(session, iteration, event_count),
+            stop_requested=self._stop_event.is_set,
+            retry=lambda: self._run_waiting_retry(session, iteration),
+            manual=lambda: self._run_manual_mode(session, iteration),
+            reviewer=lambda: self._finish_on_reviewer_let_exit(session, iteration),
+            evaluate=lambda: self._run_evaluator(session, iteration, feedback),
+        )
+        decision = await policy.next(session)
+        if decision.handled:
             return
-
-        # Check if we should stop after iteration
-        if session.loop_status != "yes":
-            return
-
-        # Check if the last assistant message contains an unanswered question
-        # If yes, wait for user input before continuing to the next iteration
-        if await self._wait_if_unanswered_question(session, iteration, event_count):
-            return
-
-        # _stop_event race fix: re-check after query
-        if self._stop_event.is_set():
+        if decision.action is TurnAction.FINISH:
             await self._set_loop_status(session, "no", "user_pause")
             return
-
-        # Handle WAITING_RETRY (loop_hold)
-        if await self._run_waiting_retry(session, iteration):
-            return
-
-        # Manual mode: block on await_manual_prompt
-        # Skip handoff_agent sessions — they auto-complete via evaluator.
-        if await self._run_manual_mode(session, iteration):
-            return
-
-        # Check reviewer_let_exit
-        if await self._finish_on_reviewer_let_exit(session, iteration):
-            return
-
-        # Run evaluator (if configured)
-        feedback, eval_completed = await self._run_evaluator(session, iteration, feedback)
-        if eval_completed:
-            return
-
-        # Check max_iterations
         if await self._finish_on_max_iterations(session, iteration):
             return
-
-        # Continue to next iteration
-        await self._emit_iteration_continue(session, iteration, feedback)
+        await self._emit_iteration_continue(session, iteration, decision.feedback)
 
     async def _begin_iteration(self, session: Session) -> int | None:
         """迭代前置检查（pause/stop_event/loop_status/等待恢复）；跳过时返回 None。"""
