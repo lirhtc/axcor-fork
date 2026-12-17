@@ -77,6 +77,7 @@ from workflow_controller.core.status_maps import (
     implicit_projection_status,
     next_pause_gear,
 )
+from workflow_controller.core.workflow_store import read_workflow_view
 from workflow_controller.core.workspace import ScopeKind, ScopeState
 from workflow_controller.core.workspace.actions import (
     AbandonScope as CoreAbandonScope,
@@ -539,7 +540,7 @@ class _RecoveryService:
         if factory is None:
             await self._fail(run, f"格式 {run.format} 没有驱动工厂")
             return
-        blob = await self._run_store.load_driver_state(run.run_id)
+        blob = await self._coord.load_driver_snapshot(run.run_id)
         if blob is None:
             await self._fail(run, "无驱动快照，无法恢复")
             return
@@ -610,6 +611,7 @@ class RunCoordinator:
             self.run_data_root,
             bus,
         )
+        self._workflows = self._host.workflows
         self._programs: ProgramStore = FileProgramStore(self.run_data_root, ProgramPackager())
         self._group_control = _GroupControlEngine(self)
         self._admission = _AdmissionGate(self)
@@ -989,7 +991,7 @@ class RunCoordinator:
 
     async def load_driver_snapshot(self, run_id: str) -> dict[str, Any] | None:
         """最新驱动快照（读盘；配置重读与外部对账用）。"""
-        return await self._run_store.load_driver_state(run_id)
+        return await self._workflows.load(run_id)
 
     async def recover_at_boot(self, *, skip: Collection[str] = ()) -> None:
         """boot 恢复对账入口（skip 按步名单跳过，启动路径排障用）。"""
@@ -1108,20 +1110,12 @@ class RunCoordinator:
 
     async def _load_run_state_driver_view(self, run_id: str) -> dict[str, Any] | None:
         """workflow run 的驱动投影：应答不可用时逐级降级读盘。"""
-        driver: dict[str, Any] | None = None
+        active = None
         if run_id in self._runtimes:
-            with contextlib.suppress(Exception):
-                driver = await self.driver_projection(run_id, timeout_s=STATE_PROJECTION_TIMEOUT_S)
-        # 投影应答不可用（任务忙超时 / runtime 已退出）降级：优先终态收尾
-        # 落盘的最终投影（消费面要的投影形状）；未落盘（忙时窗 / 收尾投影
-        # 软失败 / v4 前旧 run）回落盘上最新快照，快照亦缺保持 None
-        if driver is None:
-            with contextlib.suppress(Exception):
-                driver = await self._run_store.load_driver_projection(run_id)
-        if driver is None:
-            with contextlib.suppress(Exception):
-                driver = await self._run_store.load_driver_state(run_id)
-        return driver
+            active = functools.partial(
+                self.driver_projection, run_id, timeout_s=STATE_PROJECTION_TIMEOUT_S
+            )
+        return await read_workflow_view(self._workflows, run_id, active)
 
     def _deletable_run_root(self, run_id: str) -> Path | None:
         """物理删除目标：run_id 须为 12 位十六进制格式且解析后仍是 runs 根的严格子路径，否则 None。"""
@@ -1155,6 +1149,7 @@ class RunCoordinator:
             list_sessions=self.list_run_sessions,
             guarded_call=self._guarded_factory_call,
             frozen_program_fn=self._frozen_program,
+            load_progress=self._workflows.load,
         )
 
     def _frozen_program(self, run_id: str) -> Path:
@@ -1306,7 +1301,7 @@ class RunCoordinator:
         async with rt.checkpoint_lock:
             if rt.poisoned or self._runtimes.get(rt.run_id) is not rt:
                 return  # 已弃用的驱动线程不得覆写新运行时或终态快照
-            await self._run_store.save_driver_state(rt.run_id, action.blob)
+            await self._workflows.save(rt.run_id, action.blob, history=False)
 
     def _on_run_task_done(self, run_id: str, task: asyncio.Task[None]) -> None:
         """run 任务退出回调：清运行时/任务注册表与 stale 停止标记，异常留痕。"""
@@ -1789,7 +1784,8 @@ class RunCoordinator:
     ) -> None:
         """执行建区：首动作惰性建树，再建子工作区并落 scope_start 检查点。"""
         try:
-            prepared = await self._prepare_scope_and_checkpoint(rt, action)
+            version = await self._persist_orchestration_ref(rt)
+            prepared = await self._prepare_scope_and_checkpoint(rt, action, version)
         except Exception as e:
             await self._reply_workspace_failure(rt, action, error=e)
             return
@@ -1798,11 +1794,10 @@ class RunCoordinator:
         )
 
     async def _prepare_scope_and_checkpoint(
-        self, rt: RunRuntime, action: PrepareScopeWorkspace
+        self, rt: RunRuntime, action: PrepareScopeWorkspace, orchestration_ref: str
     ) -> Any:
         """建区执行体：先落编排状态版本，再建工作区并写 scope_start 检查点。"""
         tree = await self._ensure_workspace_tree(rt, action.config)
-        orchestration_ref = await self._persist_orchestration_ref(rt)
         scope_kind = _WORKSPACE_SCOPE_KINDS.get(action.scope_kind)
         if scope_kind is None:
             raise ValueError(f"未知作用域种类：{action.scope_kind!r}")
@@ -1964,13 +1959,7 @@ class RunCoordinator:
     async def _persist_orchestration_ref(self, rt: RunRuntime) -> str:
         """先落编排状态快照再取其版本引用（检查点持久化顺序的第一步）。"""
         blob = await self._call_driver(rt, "snapshot")
-        await self._run_store.save_driver_state(rt.run_id, dict(blob))
-        seq = await self._run_store.append_driver_snapshot(rt.run_id, dict(blob))
-        if seq is None:  # 内容未变：最新历史行即当前版本
-            seq = await self._run_store.latest_driver_snapshot_id(rt.run_id)
-        if seq is None:
-            raise RuntimeError("编排状态快照版本缺失：检查点前置持久化失败")
-        return f"driver-snapshot:{seq}"
+        return await self._workflows.checkpoint(rt.run_id, blob)
 
     async def _execute_workspace_abandon(self, rt: RunRuntime, action: AbandonScope) -> None:
         """执行废弃：移除作用域及后代工作区并各自换代。"""
@@ -2127,7 +2116,7 @@ class RunCoordinator:
             rt,
             timeout_s=_FINAL_PROJECTION_TIMEOUT_S,
             call_driver_soft=self._call_driver_soft,
-            save_driver_projection=self._run_store.save_driver_projection,
+            save_driver_projection=self._workflows.save_projection,
         )
 
     async def _call_driver(self, rt: RunRuntime, method: str, *args: Any) -> Any:

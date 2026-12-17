@@ -702,6 +702,7 @@ async def restore_workflow_driver(
     list_sessions: Callable[[str], Awaitable[list[RunSessionInfo]]],
     guarded_call: Callable[..., Awaitable[Any]],
     frozen_program_fn: Callable[[str], Path],
+    load_progress: Callable[[str], Awaitable[dict[str, Any] | None]],
 ) -> RunDriver:
     """终态重开的驱动重建：优先快照 restore，缺快照回退冻结程序 re-create。"""
     factory = driver_factories.get(run.format)
@@ -711,7 +712,7 @@ async def restore_workflow_driver(
         raise ValueError(error)
     sessions = await list_sessions(run.run_id)
     try:
-        blob = await run_store.load_driver_state(run.run_id)
+        blob = await load_progress(run.run_id)
         if blob is not None:
             return cast(
                 "RunDriver",

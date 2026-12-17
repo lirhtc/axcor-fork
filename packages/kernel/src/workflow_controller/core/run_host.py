@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from workflow_controller.config.settings import LoopConfig, SessionConfig
+from workflow_controller.core.workflow_store import SQLiteWorkflowStore, WorkflowStore
 from workflow_controller.plugin import run_driver
 from workflow_controller.plugin.run_driver import (
     ArtifactRead,
@@ -111,6 +112,7 @@ class RunHost:
     ) -> None:
         self._orch = orchestrator
         self._run_store = run_store
+        self.workflows: WorkflowStore = SQLiteWorkflowStore(run_store)
         self._affiliation = affiliation
         self._notifier = notifier
         self._run_root = run_root
@@ -435,9 +437,7 @@ class RunHost:
         self, run_id: str, blob: Mapping[str, Any], *, history: bool = True
     ) -> None:
         """驱动状态落盘（最新 + 历史）。"""
-        await self._run_store.save_driver_state(run_id, dict(blob))
-        if history:
-            await self._run_store.append_driver_snapshot(run_id, dict(blob))
+        await self.workflows.save(run_id, blob, history=history)
 
     async def _start_run_session(
         self, run_id: str, spec: SessionSpec, role: str, context: str | None
