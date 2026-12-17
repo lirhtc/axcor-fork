@@ -124,6 +124,9 @@ jobs:
             exit 1
           fi
 
+      - name: 在不含 Graph 的安装环境运行兼容检查
+        run: $RUNNER_TEMP/kernel-only/bin/python -I scripts/check_installed_compat.py
+
       - name: headless fake run 冒烟
         run: $RUNNER_TEMP/kernel-only/bin/python scripts/fake_run_smoke.py
 
