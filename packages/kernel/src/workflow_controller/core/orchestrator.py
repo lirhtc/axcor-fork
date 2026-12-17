@@ -50,7 +50,6 @@ from workflow_controller.core.orchestrator_helpers import (
     _build_file_change_context,
     _build_gate_question_event,
     _build_iteration_boundary_event,
-    _build_manual_prompt_event,
     _build_pre_tool_use_denial,
     _build_pre_tool_use_event,
     _build_reviewer_runtime_config,
@@ -114,6 +113,7 @@ from workflow_controller.event.type_registry import EventTypeRegistry
 from workflow_controller.hooks.adapter import HookPayloadAdapter
 from workflow_controller.hooks.hook_config import HookConfigGenerator
 from workflow_controller.hooks.server import HookServer, HookServerStartupError
+from workflow_controller.kernel.bootstrap import create_session_manager
 from workflow_controller.plugin.base import IterationGateResult, Plugin, compose_initial_prompt
 from workflow_controller.plugin.file_changes import (
     FileChangeContext,
@@ -1014,8 +1014,7 @@ class Orchestrator:
 
     async def inject_prompt(self, session_id: str, prompt: str) -> None:
         """成员定向注入薄原语（注入 + 手工操作留痕）。"""
-        await self.pool.inject_prompt(session_id, prompt)
-        await self.bus.emit(_build_manual_prompt_event(session_id, prompt))
+        await self._session_manager.send(session_id, prompt)
 
     async def inject_feedback(self, session_id: str, feedback: str) -> None:
         """程序化下一轮反馈注入薄原语（不留人工操作事件）。"""
@@ -2347,6 +2346,7 @@ class Orchestrator:
             store_router=self.event_router,
             type_registry=EventTypeRegistry(),
         )
+        self._session_manager = create_session_manager(self.pool, self.bus)
 
     def _init_runtime_slots(self) -> None:
         """运行时槽位初始化：评估器/loop 注册表/评审器句柄等（__init__ 专用）。"""

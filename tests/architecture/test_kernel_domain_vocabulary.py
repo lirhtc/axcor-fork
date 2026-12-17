@@ -47,6 +47,7 @@ KERNEL_DIRS = (
     "driver",
     "event",
     "hooks",
+    "kernel",
     "plugin",
     "session",
     "store",

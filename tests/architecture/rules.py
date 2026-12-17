@@ -40,6 +40,7 @@ REGISTERED_TOP_LEVEL_PACKAGES = frozenset(
         "driver",
         "event",
         "hooks",
+        "kernel",
         "plugin",
         "plugins",
         "resources",
