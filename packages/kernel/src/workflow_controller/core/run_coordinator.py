@@ -1609,6 +1609,9 @@ class RunCoordinator:
     async def _dispatch(self, rt: RunRuntime, action: RunAction) -> None:
         """动作 → 执行面；Start 类派发即返回，回执经通知回投。"""
         key = rt.command_keys.pop(id(action), None)
+        if key and isinstance(action, StartProcess):
+            await self._host.process_command(rt.run_id, key, action, rt.process_commands)
+            return
         if key and isinstance(action, StartSession):
             rt.amt_injected = False
             self._host.dispatch_member(rt.run_id, key, action, self._application.decisions)

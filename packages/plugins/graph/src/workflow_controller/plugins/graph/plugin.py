@@ -125,6 +125,12 @@ def _publish_workflow_status(work_dir: Path, workflow: Path, user_prompt: Path) 
 class GraphDriverFactory:
     """graph-yaml@1 驱动工厂：经插件供给/恢复正规驱动。"""
 
+    @staticmethod
+    def persist_process(context: str | None) -> bool:
+        """普通 bash 在恢复时仍需按既有规则重排一次，验收脚本按原命令继续。"""
+        return bool(context and context.endswith("/verify"))
+
+    durable_starts = True
     discard_terminal_sessions_at_boot = True
 
     def __init__(self, plugin_lookup: Any) -> None:

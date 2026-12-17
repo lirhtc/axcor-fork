@@ -342,6 +342,31 @@ class GraphDriver:
             self._rollback.complete_rebuilding()
             return self._persist_before_actions(prior_state, actions)
 
+    def restore_pending(self, actions: list[RunAction]) -> None:
+        """恢复启动与验收之间的相位，避免组恢复再次重排对应节点。"""
+        for action in actions:
+            if not isinstance(action, (StartProcess, StartSession)) or not action.context:
+                continue
+            if not action.context.startswith("node="):
+                continue
+            node, _, suffix = action.context.removeprefix("node=").partition("/")
+            if node not in self._state.interrupted_nodes:
+                continue
+            if isinstance(action, StartProcess):
+                phase = {"verify": PHASE_VERIFY_PROC, "report": PHASE_REPORT}.get(
+                    suffix, PHASE_EXEC_PROC
+                )
+            else:
+                phase = PHASE_VERIFY_SPAWN if suffix == "verify" else PHASE_SPAWN
+            act = NodeActivity(node_id=node, phase=phase, attempt=self._state.attempts(node))
+            if isinstance(action, StartProcess) and phase == PHASE_VERIFY_PROC:
+                act.verify = {"verify_type": "script", "script": action.cmd}
+            self.backfill_workspace_mapping(act)
+            self._nodes[node] = act
+            self._state.set_node_status(node, "running")
+            if self._resume_nodes is not None:
+                self._resume_nodes = self._resume_nodes - {node}
+
     def prepare_recovery(
         self,
         *,

@@ -25,7 +25,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from workflow_controller.config.settings import LoopConfig
-from workflow_controller.plugin.run_driver import SessionSpec, StartSession
+from workflow_controller.plugin.run_driver import SessionSpec, StartProcess, StartSession
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -36,6 +36,8 @@ if TYPE_CHECKING:
 
 def encode_start(action: RunAction) -> dict[str, Any]:
     """只序列化明确支持的命令，禁止可执行对象反序列化。"""
+    if isinstance(action, StartProcess):
+        return dict(kind="process", data=asdict(action))
     if not isinstance(action, StartSession):
         raise TypeError(type(action).__name__)
     data = asdict(action)
@@ -46,6 +48,8 @@ def encode_start(action: RunAction) -> dict[str, Any]:
 
 def decode_start(doc: dict[str, Any]) -> RunAction:
     """还原旧插件动作，命令号由应用单独传递。"""
+    if doc["kind"] == "process":
+        return StartProcess(**doc["data"])
     if doc["kind"] != "session":
         raise ValueError("unsupported workflow command")
     data = dict(doc["data"])
@@ -94,7 +98,14 @@ class DecisionStore:
                 "SELECT path FROM workflow_decisions WHERE run_id=?", (run_id,)
             ).fetchone()[0]
 
-    def commit(self, run_id: str, blob: dict, consumed: int, starts: list[RunAction]) -> list[str]:
+    def commit(
+        self,
+        run_id: str,
+        blob: dict,
+        consumed: int,
+        starts: list[RunAction],
+        completed: tuple[str, ...] = (),
+    ) -> list[str]:
         """仅在三个写操作一起成功后才能向内核派发。"""
         keys = [uuid.uuid4().hex for _ in starts]
         with self.transaction() as conn:
@@ -107,6 +118,8 @@ class DecisionStore:
                 "INSERT OR REPLACE INTO run_driver_state(run_id,blob,updated_at) VALUES(?,?,?)",
                 (run_id, json.dumps(blob, default=str), datetime.now(UTC).isoformat()),
             )
+            for key in completed:
+                conn.execute("DELETE FROM workflow_pending WHERE run_id=? AND key=?", (run_id, key))
             for key, action in zip(keys, starts, strict=True):
                 conn.execute(
                     "INSERT INTO workflow_pending(run_id,key,payload) VALUES (?,?,?)",

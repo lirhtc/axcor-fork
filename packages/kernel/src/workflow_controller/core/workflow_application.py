@@ -20,12 +20,17 @@ import asyncio
 import uuid
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from workflow_controller.core.run_coordinator_helpers import LoopState
 from workflow_controller.core.runs import RunStatus
 from workflow_controller.core.workflow_decisions import DecisionStore
-from workflow_controller.plugin.run_driver import RunOccupiedError, StartSession
+from workflow_controller.plugin.run_driver import (
+    ProcessExit,
+    RunOccupiedError,
+    StartProcess,
+    StartSession,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -33,6 +38,13 @@ if TYPE_CHECKING:
     from workflow_controller.core.run_coordinator_helpers import RunConfig
     from workflow_controller.core.runs import RunRecord, RunStore
     from workflow_controller.plugin.run_driver import RunDriver, RunDriverFactory
+
+
+@runtime_checkable
+class PendingAware(Protocol):
+    """引擎按应用已提交的待办恢复相位。"""
+
+    def restore_pending(self, actions: list) -> None: ...
 
 
 class WorkflowController:
@@ -52,7 +64,12 @@ class WorkflowController:
             await asyncio.to_thread(self.decisions.bind, rt.run_id, "legacy") == "application"
         )
         if rt.durable:
-            for key, action in await asyncio.to_thread(self.decisions.pending, rt.run_id):
+            pending = await asyncio.to_thread(self.decisions.pending, rt.run_id)
+            if pending and isinstance(rt.driver, PendingAware):
+                await asyncio.to_thread(
+                    rt.driver.restore_pending, [action for _, action in pending]
+                )
+            for key, action in pending:
                 rt.command_keys[id(action)] = key
                 defer(rt, action)
         first = True
@@ -67,11 +84,22 @@ class WorkflowController:
         """旧驱动仍由原有界线程池同步决定。"""
         actions = await call(rt, "decide", world, notes)
         if rt.durable and not rt.terminal_accepted:
-            starts = [action for action in actions if isinstance(action, StartSession)]
+            track = getattr(self.formats[rt.format], "persist_process", None)
+            starts = [
+                action
+                for action in actions
+                if isinstance(action, StartSession)
+                or (isinstance(action, StartProcess) and track and track(action.context))
+            ]
             if starts or notes:
                 snapshot = await call(rt, "snapshot")
+                completed = tuple(
+                    rt.process_commands.pop(n.proc_id)
+                    for n in notes
+                    if isinstance(n, ProcessExit) and n.proc_id in rt.process_commands
+                )
                 keys = await asyncio.to_thread(
-                    self.decisions.commit, rt.run_id, snapshot, len(notes), starts
+                    self.decisions.commit, rt.run_id, snapshot, len(notes), starts, completed
                 )
                 for action, key in zip(starts, keys, strict=True):
                     rt.command_keys[id(action)] = key
@@ -84,7 +112,11 @@ class WorkflowController:
         run, fmt, driver = await prepare_workflow_run(
             self.store, self.formats, freeze, config, program_path
         )
-        path = "application" if fmt == "fake@1" else "legacy"
+        path = (
+            "application"
+            if fmt == "fake@1" or getattr(self.formats[fmt], "durable_starts", False) is True
+            else "legacy"
+        )
         await asyncio.to_thread(self.decisions.bind, run.run_id, path)
         self.spawn(run.run_id, fmt, driver, max_parallel=config.max_parallel)
         return await self.store.get(run.run_id)

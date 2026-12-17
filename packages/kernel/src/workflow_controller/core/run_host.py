@@ -44,6 +44,7 @@ from workflow_controller.plugin.run_driver import (
     RunNotification,
     SessionActivated,
     SessionSpec,
+    StartProcess,
     StartSession,
 )
 
@@ -340,6 +341,36 @@ class RunHost:
         if not await self._run_store.session_in_run(run_id, session_id):
             return
         self._orch.discard_terminal_session(session_id)
+
+    async def process_command(
+        self, run_id: str, key: str, action: StartProcess, bindings: dict[str, str]
+    ) -> None:
+        """命令先领取再创建进程，已知退出只补回执。"""
+        commands = CommandStore(self._run_store.db_path)
+        cmd, _ = await asyncio.to_thread(
+            commands.accept_once, run_id, key, asdict(action), "process"
+        )
+        if cmd.state == "done" and cmd.result:
+            proc_id = cmd.result["proc_id"]
+            row = await asyncio.to_thread(self._run_event_store().process_exit, run_id, proc_id)
+            if row is not None:
+                bindings[proc_id] = key
+                self._notify_process_exit_once(
+                    run_id, proc_id, action.context, row["data"]["returncode"]
+                )
+                return
+        if cmd.state != "accepted" or not await asyncio.to_thread(commands.claim, run_id, key):
+            raise RuntimeError("unknown process command: " + key)
+        proc_id = self.start_process(
+            run_id,
+            action.cmd,
+            action.cwd,
+            env=action.env,
+            context=action.context,
+            stream=action.stream,
+        )
+        bindings[proc_id] = key
+        await asyncio.to_thread(commands.finish, run_id, key, {"proc_id": proc_id})
 
     def start_process(
         self,
