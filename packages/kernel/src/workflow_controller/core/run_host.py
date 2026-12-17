@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from workflow_controller.config.settings import LoopConfig, SessionConfig
+from workflow_controller.core.resource_groups import ActivationReceipt
 from workflow_controller.core.workflow_store import SQLiteWorkflowStore, WorkflowStore
 from workflow_controller.plugin import run_driver
 from workflow_controller.plugin.run_driver import (
@@ -228,11 +229,13 @@ class RunHost:
     ) -> None:
         """受监督后台任务推进，派发即返回；回执（成败都发）经通知回投。"""
         self._reject_reserved_overrides(spec)
+        receipt = ActivationReceipt(functools.partial(self._notifier, run_id), spec.name, context)
         task = asyncio.create_task(
-            self._start_run_session(run_id, spec, role, context),
+            self._start_run_session(run_id, spec, role, context, receipt),
             name=f"run-session:{run_id}:{spec.name}",
         )
         self._supervised.setdefault(run_id, set()).add(task)
+        task.add_done_callback(receipt.on_done)
         task.add_done_callback(functools.partial(self._drop_task, self._supervised, run_id))
 
     def restart_run_session(
@@ -246,11 +249,17 @@ class RunHost:
         """成员重启复合原语：受监督后台任务推进，派发即返回；回执经通知回投。"""
         if spec_override is not None:
             self._reject_reserved_overrides(spec_override)
+        receipt = ActivationReceipt(
+            functools.partial(self._notifier, run_id), session_id, context_override
+        )
         task = asyncio.create_task(
-            self._restart_run_session(run_id, session_id, policy, spec_override, context_override),
+            self._restart_run_session(
+                run_id, session_id, policy, spec_override, context_override, receipt
+            ),
             name=f"run-restart:{run_id}:{session_id}",
         )
         self._supervised.setdefault(run_id, set()).add(task)
+        task.add_done_callback(receipt.on_done)
         task.add_done_callback(functools.partial(self._drop_task, self._supervised, run_id))
 
     async def drain_session_births(self, run_id: str, timeout_s: float) -> None:
@@ -440,7 +449,12 @@ class RunHost:
         await self.workflows.save(run_id, blob, history=history)
 
     async def _start_run_session(
-        self, run_id: str, spec: SessionSpec, role: str, context: str | None
+        self,
+        run_id: str,
+        spec: SessionSpec,
+        role: str,
+        context: str | None,
+        receipt: ActivationReceipt,
     ) -> None:
         """出生任务体：SO 激活成员；失败发失败回执，成功幂等回退挂靠并补记 context。"""
         birth_kwargs: dict[str, Any] = {}
@@ -453,8 +467,7 @@ class RunHost:
                 **birth_kwargs,
             )
         except Exception as e:
-            self._notifier(
-                run_id,
+            receipt.settle(
                 SessionActivated(
                     session_id=spec.name,
                     context=context,
@@ -470,8 +483,7 @@ class RunHost:
             # 走归属服务（行 + 缓存同写）：事件打戳与结局回执都从缓存取
             # context，只写行会让驱动侧按旧 context 对不上账
             await self._affiliation.set_context(session.id, context)
-        self._notifier(
-            run_id,
+        receipt.settle(
             SessionActivated(session_id=session.id, context=context, ok=True),
         )
 
@@ -482,6 +494,7 @@ class RunHost:
         policy: RestartPolicy,
         spec_override: SessionSpec | None,
         context_override: str | None,
+        receipt: ActivationReceipt,
     ) -> None:
         """重启任务体：按策略复用续跑、停旧起新或超时续跑；成败都回执。
 
@@ -505,8 +518,7 @@ class RunHost:
                 # 同 Start 路口径：行 + 缓存同写（RestartSession 的换代 context）
                 await self._affiliation.set_context(session_id, context_override)
         except Exception as e:
-            self._notifier(
-                run_id,
+            receipt.settle(
                 SessionActivated(
                     session_id=session_id,
                     context=context_override,
@@ -515,8 +527,7 @@ class RunHost:
                 ),
             )
             return
-        self._notifier(
-            run_id,
+        receipt.settle(
             SessionActivated(session_id=session_id, context=context_override, ok=True),
         )
 

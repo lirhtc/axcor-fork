@@ -19,8 +19,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
+from workflow_controller.plugin.run_driver import SessionActivated
+
 if TYPE_CHECKING:
+    import asyncio
     import sqlite3
+    from collections.abc import Callable
+
+    from workflow_controller.core.run_coordinator_helpers import RunRuntime
 
 
 @dataclass(frozen=True)
@@ -35,9 +41,70 @@ class StateStore(Protocol):
     async def group_session_ids(self, group_id: str) -> list[str]: ...
 
 
+class ActivationReceipt:
+    """每次派发独占一份回执，取消和正常完成争用同一结算机会。"""
+
+    def __init__(
+        self, submit: Callable[[SessionActivated], None], identity: str, context: str | None
+    ) -> None:
+        self._submit = submit
+        self._identity = identity
+        self._context = context
+        self._settled = False
+
+    def settle(self, result: SessionActivated) -> None:
+        if not self._settled:
+            self._settled = True
+            self._submit(result)
+
+    def on_done(self, task: asyncio.Task[None]) -> None:
+        if task.cancelled():
+            self.settle(SessionActivated(self._identity, self._context, False, "cancelled"))
+
+
 class ResourceGroupManager:
     def __init__(self, state: StateStore) -> None:
         self._state = state
+        self._paused: set[str] = set()
+
+    def pause_admission(self, run_id: str) -> None:
+        self._paused.add(run_id)
+
+    def open_admission(self, run_id: str) -> None:
+        self._paused.discard(run_id)
+
+    def admission_open(self, run_id: str) -> bool:
+        return run_id not in self._paused
+
+    def can_start(
+        self, rt: RunRuntime, terminal: Callable[[str], bool], replacing: str | None
+    ) -> bool:
+        """在同一事件循环同步判定。脚本和还没派发的任务不计入额度。"""
+        if not self.admission_open(rt.run_id):
+            return False
+        if rt.max_parallel is None:
+            return True
+        active = rt.in_flight - rt.deferred_starts
+        active += sum(
+            1
+            for sid in rt.session_ids
+            if sid != replacing and sid not in rt.in_flight_sessions and not terminal(sid)
+        )
+        return active < rt.max_parallel
+
+    def reserve(
+        self, rt: RunRuntime, *, replacing: str | None, context: str | None, queued: bool
+    ) -> None:
+        if not self.admission_open(rt.run_id):
+            raise RuntimeError("资源组已暂停新会话")
+        if queued:
+            rt.deferred_starts -= 1
+        else:
+            rt.in_flight += 1
+        if replacing:
+            rt.in_flight_sessions.add(replacing)
+        elif context:
+            rt.in_flight_contexts.add(context)
 
     async def for_run(self, run_id: str) -> ResourceGroup:
         return await self._state.resource_group(run_id)

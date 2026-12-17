@@ -144,7 +144,7 @@ from workflow_controller.watchdog.fault import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
+    from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping
     from concurrent.futures import Future, ThreadPoolExecutor
     from pathlib import Path
 
@@ -389,54 +389,28 @@ class _AdmissionGate:
             rt.deferred_starts += 1
             rt.in_flight += 1
 
-    @staticmethod
-    def _mark_in_flight(rt: RunRuntime, action: RunAction) -> None:
-        """在途标记（world 成员 in_flight 投影）：出生记 context，重启记 session。"""
-        if isinstance(action, StartSession) and action.context:
-            rt.in_flight_contexts.add(action.context)
-        elif isinstance(action, RestartSession):
-            rt.in_flight_sessions.add(action.session_id)
-
     def admit(self, rt: RunRuntime, action: RunAction | None = None) -> bool:
-        """容量判定：在途出生 + 未终态成员未达上限（None = 不限）。
+        replacing = action.session_id if isinstance(action, RestartSession) else None
+        return self._coord.groups.can_start(rt, self._coord.session_is_terminal, replacing)
 
-        在册未终态成员的重启是槽位置换：目标成员自身不占新槽（正在重启的
-        成员从活成员计数中剔除）——否则 in_flight 与 deferred_starts 相消后
-        active 仍含目标成员，pump 永不弹、run 挂死。
-        """
-        cap = rt.max_parallel
-        if cap is None:
-            return True
-        replacing = set(rt.in_flight_sessions)
-        if isinstance(action, RestartSession):
-            replacing.add(action.session_id)
-        active = rt.in_flight - rt.deferred_starts
-        active += sum(
-            1
-            for sid in rt.session_ids
-            if sid not in replacing and not self._coord.session_is_terminal(sid)
-        )
-        return active < cap
-
-    def charge(self, rt: RunRuntime, action: RunAction) -> None:
-        """直发动作计入在途（与 defer 对称，回执统一回收）。"""
+    def charge(self, rt: RunRuntime, action: RunAction, *, queued: bool = False) -> None:
         if isinstance(action, START_LIKE_ACTIONS):
-            rt.in_flight += 1
-            self._mark_in_flight(rt, action)
+            self._coord.groups.reserve(
+                rt,
+                replacing=action.session_id if isinstance(action, RestartSession) else None,
+                context=action.context if isinstance(action, StartSession) else None,
+                queued=queued,
+            )
 
-    def pump(self, rt: RunRuntime) -> list[RunAction]:
-        """容量内按序弹出挂起动作（暂停窗/终态轮由调用方把关，此处不弹）。"""
-        out: list[RunAction] = []
+    def pump(self, rt: RunRuntime) -> Iterator[RunAction]:
+        """每次只预留一个名额，前一动作交回控制权后重新检查准入。"""
         while rt.deferred:
             action = rt.deferred[0]
             if isinstance(action, START_LIKE_ACTIONS) and not self.admit(rt, action):
                 break
             rt.deferred.popleft()
-            if isinstance(action, START_LIKE_ACTIONS):
-                rt.deferred_starts -= 1
-                self._mark_in_flight(rt, action)
-            out.append(action)
-        return out
+            self.charge(rt, action, queued=True)
+            yield action
 
 
 class _TerminalSequencer:
