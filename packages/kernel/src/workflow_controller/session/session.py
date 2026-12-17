@@ -26,6 +26,7 @@ from uuid import uuid4
 from workflow_controller.config.settings import SessionConfig
 from workflow_controller.kernel.core.session.state import SessionControl
 from workflow_controller.kernel.core.session.state import SessionState as SessionState
+from workflow_controller.kernel.core.session.turn import closing_stream
 from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
 
 if TYPE_CHECKING:
@@ -189,7 +190,7 @@ class Session(SessionControl):
             self._resume_next = False
             self._driver = driver
             driver_error = ""
-            async for event in driver.query(
+            stream = driver.query(
                 prompt,
                 iteration=iteration,
                 session_id=self.id,
@@ -202,9 +203,11 @@ class Session(SessionControl):
                 system_prompt=self.config.system_prompt,
                 agent_name=getattr(self.config, "agent_name", "") or "",
                 **({"provider_binding": binding} if binding is not None else {}),
-            ):
-                driver_error = await self._process_query_event(event, driver_error)
-                yield event
+            )
+            async with closing_stream(stream):
+                async for event in stream:
+                    driver_error = await self._process_query_event(event, driver_error)
+                    yield event
         except Exception as e:
             async for error_event in self._emit_query_error(e, iteration):
                 yield error_event

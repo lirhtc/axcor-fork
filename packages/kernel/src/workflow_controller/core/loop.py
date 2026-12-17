@@ -18,11 +18,13 @@ import asyncio
 import contextlib
 import logging
 from enum import Enum
+from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 from jinja2 import BaseLoader, Environment, TemplateError, select_autoescape
 
 from workflow_controller.core.reviewer import NL_QUESTION_CORE_ZH, is_nl_question
+from workflow_controller.kernel.core.session.turn import Turn, Wake
 from workflow_controller.session.events import (
     COMPLETED_STOP_REASONS,
     Event,
@@ -35,7 +37,7 @@ from workflow_controller.support.tasks import spawn
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Coroutine
 
     from workflow_controller.core.evaluator import Evaluator
     from workflow_controller.event.event_bus import EventBus
@@ -140,7 +142,6 @@ class SingleLoopEngine:
         self._on_query_start = on_query_start
         self._current_session: Session | None = None
         self._current_evaluator: Evaluator | None = None
-        self._current_task: asyncio.Task[None] | None = None
         self._running = False
         self._stop_event = asyncio.Event()
         self._reviewer_let_exit: bool = False
@@ -148,6 +149,11 @@ class SingleLoopEngine:
         self._retry_wake_event: asyncio.Event = asyncio.Event()
         self._jinja_env = Environment(loader=BaseLoader(), autoescape=select_autoescape())
         logger.info("SingleLoopEngine initialized (per-session runtime)")
+
+    @cached_property
+    def _turn(self) -> Turn:
+        """每条循环持有自己的单轮执行权。"""
+        return Turn()
 
     @staticmethod
     def _last_assistant_text(events: list[Event]) -> str:
@@ -167,12 +173,10 @@ class SingleLoopEngine:
             old_session = self._current_session
             await self._set_loop_status(old_session, "no", "switched_to_another")
             self._current_session = None
-            task = self._current_task
-            if task is not None and not task.done():
-                task.cancel()
+            task = self._turn.cancel()
+            if task is not None and task is not asyncio.current_task():
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
-                self._current_task = None
             logger.info("SingleLoopEngine: switching from %s to %s", old_session.id, session.id)
 
         self._current_session = session
@@ -260,9 +264,7 @@ class SingleLoopEngine:
         """
         self._running = False
         self._stop_event.set()
-        task = self._current_task
-        if task is not None and not task.done():
-            task.cancel()
+        self._turn.cancel()
         logger.info("SingleLoopEngine: stop requested")
 
     async def run(self) -> None:
@@ -274,7 +276,16 @@ class SingleLoopEngine:
         watching that session and waits for take_over() to be called
         with a new session.
         """
+        if self._running:
+            raise RuntimeError("session loop already running")
         self._running = True
+        try:
+            await self._watch_sessions()
+        finally:
+            self._running = False
+
+    async def _watch_sessions(self) -> None:
+        """宿主循环负责多轮决策。"""
         logger.info("SingleLoopEngine: starting main loop")
 
         had_session = self._current_session is not None
@@ -308,7 +319,6 @@ class SingleLoopEngine:
             # Run one iteration with error handling
             try:
                 logger.info("SingleLoopEngine: starting iteration for %s", session.id)
-                self._current_task = asyncio.current_task()
                 await self._run_iteration(session)
                 logger.info("SingleLoopEngine: iteration completed for %s", session.id)
             except asyncio.CancelledError:
@@ -317,11 +327,13 @@ class SingleLoopEngine:
                     await self._resume_after_auth_switch(session)
                 if self._stop_event.is_set():
                     break
+                task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    raise
                 continue
             except Exception as e:
                 await self._handle_iteration_error(session, e)
 
-        self._running = False
         logger.info("SingleLoopEngine: main loop stopped")
 
     async def _stop_watching_session(self, session: Session) -> None:
@@ -350,7 +362,11 @@ class SingleLoopEngine:
             if self._auth_switch_requested.is_set():
                 await self._resume_after_auth_switch(session)
                 break
-            if session.loop_status != "yes" or session.loop_hold != "waiting_retry":
+            if (
+                self._stop_event.is_set()
+                or session.loop_status != "yes"
+                or session.loop_hold != "waiting_retry"
+            ):
                 break
             await asyncio.sleep(0.1)
         session.loop_hold = None
@@ -406,37 +422,28 @@ class SingleLoopEngine:
         await self._set_loop_status(session, "yes", None)
 
     async def _await_first(
-        self, session: Session, *tasks: asyncio.Task[Any]
-    ) -> list[asyncio.Task[Any]] | None:
-        """等待首个完成并取消其余；命中 stop/auth 控制位时按各自路径收尾。
-
-        返回完成集合；返回 None 表示控制位已收尾（调用方直接 return）。
-        """
-        stop_task = asyncio.create_task(self._stop_event.wait())
-        auth_task = asyncio.create_task(self._auth_switch_requested.wait())
-        pending = set((*tasks, stop_task, auth_task))
-        try:
-            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-        if stop_task in done:
+        self,
+        session: Session,
+        *sources: Callable[[], Coroutine[Any, Any, Any]],
+        notify: Callable[[], Awaitable[None]] | None = None,
+    ) -> tuple[bool, Any]:
+        """按原优先级处理停止和凭据切换。"""
+        wake, value = await self._turn.wait(
+            self._stop_event, self._auth_switch_requested, *sources, notify=notify
+        )
+        if wake is Wake.STOP:
             await self._set_loop_status(session, "no", "user_pause")
-            return None
-        if auth_task in done:
+        elif wake is Wake.INTERRUPT:
             await self._resume_after_auth_switch(session)
-            return None
-        return list(done)
+        return wake is Wake.READY, value
 
     async def _run_iteration(self, session: Session) -> None:
-        """Run one iteration of the session.
+        """一次执行及随后的策略判断共同占有本轮。"""
+        with self._turn.claim():
+            await self._drive_iteration(session)
 
-        端到端流程：前置检查 → 组装 prompt → 执行 query 并转发事件 →
-        边界门禁 → 问句检测 / waiting_retry / 手动模式 / reviewer let_exit
-        分支 → 评估器 → max_iterations → 继续或收尾。各分支收尾时直接
-        return（下一轮由 run() 主循环再进入）。
-        """
+    async def _drive_iteration(self, session: Session) -> None:
+        """按原顺序选择门禁、等待、评审、评估或结束。"""
         iteration = await self._begin_iteration(session)
         if iteration is None:
             return
@@ -615,42 +622,26 @@ class SingleLoopEngine:
         # 仍会发出，on_stop 的 pop 幂等）。
         if self._on_query_start is not None:
             self._on_query_start(session.id)
-        session.start_active()  # 运行段起算（超时预算按实际运行计）
-        event_count = 0
-        cancelled = False
-        try:
-            async for event in session.query(prompt, iteration=iteration):
-                event_count += 1
-                # Check auth_switch mid-iteration
-                if self._auth_switch_requested.is_set():
-                    await self._resume_after_auth_switch(session)
-                    return None
-                # Check if we should stop mid-iteration
-                # 失败终态仍需转发 ERROR/ITERATION_END 到事件总线
-                if session.loop_status != "yes" and session.stop_reason not in {
-                    "error",
-                    "gate_failed",
-                }:
-                    break
-                await self.bus.emit(event)
-        except asyncio.CancelledError:
-            cancelled = True
-            raise
-        finally:
-            session.settle_active()  # 结算（正常/异常/中断均计费到此刻）
-            # 仅取消路径置位：首轮被中途取消且零事件，prompt 大概率未持久化
-            # 进 sdk 会话（进程组在 spawn→落库窗口被杀），恢复轮若只发
-            # 「请继续你之前的工作。」会得到一个无任务上下文的空会话——标记
-            # 后由恢复分支重发初始 prompt。正常完成的零事件轮（驱动空产出）
-            # prompt 已进 sdk 会话，置位会让恢复轮重发造成任务指令重复。
-            session.set_resume_reprompt(cancelled and iteration == 1 and event_count == 0)
-
+        result = await self._turn.execute(
+            session,
+            iteration,
+            lambda: session.query(prompt, iteration=iteration),
+            self.bus.emit,
+            interrupt=self._auth_switch_requested,
+            # 失败终态仍需转发 ERROR 和 ITERATION_END。
+            accept=lambda: (
+                session.loop_status == "yes" or session.stop_reason in {"error", "gate_failed"}
+            ),
+        )
+        if result.interrupted:
+            await self._resume_after_auth_switch(session)
+            return None
         logger.info(
             "SingleLoopEngine._run_iteration: session.query() returned for %s (events=%d)",
             session.id,
-            event_count,
+            result.count,
         )
-        return event_count
+        return result.count
 
     async def _run_iteration_gate(self, session: Session, iteration: int) -> bool:
         """iteration 边界门禁；返回 True 表示本轮已收尾（调用方 return）。"""
@@ -734,13 +725,15 @@ class SingleLoopEngine:
             and self._mode_getter() == "auto"
         )
         try:
-            prompt_task = asyncio.create_task(session.await_manual_prompt())
-            done = await self._await_question_answer(session, iteration, prompt_task)
+            ready, answer = await self._await_first(
+                session,
+                session.await_manual_prompt,
+                notify=lambda: self._notify_question(session, iteration),
+            )
         finally:
             session.waiting_for_auto_reply_fallback = False
-        if done is None:
-            return True
-        await self._inject_question_answer(session, iteration, prompt_task.result())
+        if ready:
+            await self._inject_question_answer(session, iteration, answer)
         return True
 
     async def _detect_unanswered_question(self, session: Session) -> bool:
@@ -759,10 +752,8 @@ class SingleLoopEngine:
             )
         return has_question
 
-    async def _await_question_answer(
-        self, session: Session, iteration: int, prompt_task: asyncio.Task[str]
-    ) -> list[asyncio.Task[Any]] | None:
-        """发 waiting_for_input 事件后等用户答问或既有等待面先到期。"""
+    async def _notify_question(self, session: Session, iteration: int) -> None:
+        """先创建输入等待者，再通知问句等待。"""
         await self._emit_bus_event(
             session.id,
             iteration,
@@ -773,7 +764,6 @@ class SingleLoopEngine:
                 "iteration": iteration,
             },
         )
-        return await self._await_first(session, prompt_task)
 
     async def _inject_question_answer(
         self, session: Session, iteration: int, user_input: str
@@ -800,10 +790,10 @@ class SingleLoopEngine:
         logger.info("SingleLoopEngine: %s is in waiting_retry, sleeping", session.id)
         retry_duration = 600  # 10 minutes default
         # Sleep with interruptible wake (stop or sub-agent completion)
-        sleep_task = asyncio.create_task(asyncio.sleep(retry_duration))
-        wake_task = asyncio.create_task(self._retry_wake_event.wait())
-        done = await self._await_first(session, sleep_task, wake_task)
-        if done is None:
+        ready, _ = await self._await_first(
+            session, lambda: asyncio.sleep(retry_duration), self._retry_wake_event.wait
+        )
+        if not ready:
             return True
         # Sleep finished or woken early
         session.loop_hold = None
@@ -838,11 +828,9 @@ class SingleLoopEngine:
                     "iteration": iteration,
                 },
             )
-            prompt_task = asyncio.create_task(session.await_manual_prompt())
-            done = await self._await_first(session, prompt_task)
-            if done is None:
+            ready, manual_text = await self._await_first(session, session.await_manual_prompt)
+            if not ready:
                 return True
-            manual_text = prompt_task.result()
             await self._emit_bus_event(
                 session.id,
                 iteration,
