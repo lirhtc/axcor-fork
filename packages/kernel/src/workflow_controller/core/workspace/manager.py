@@ -76,6 +76,7 @@ from workflow_controller.core.workspace.scope_tree import (
     ScopeKind,
     ScopeState,
 )
+from workflow_controller.core.workspace.versions import WorkspaceVersionReader
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
@@ -93,6 +94,7 @@ if TYPE_CHECKING:
         WorkspaceRepository,
     )
     from workflow_controller.core.workspace.scope_tree import ScopeRecord, ScopeTree
+    from workflow_controller.plugin._workspace_versions import WorkspaceVersions
 
 # 后台写进程排空钩子：入参为作用域标识
 BackgroundDrainHook = Callable[[str], Awaitable[None]]
@@ -586,6 +588,13 @@ class WorkspaceManager:
     async def list_scopes(self) -> list[ScopeRecord]:
         """全部作用域记录行（根起深度优先）。"""
         return await self._tree.list_all_scopes()
+
+    async def read_versions(self, request_id: str) -> WorkspaceVersions:
+        """供应用在同步决策以外获取一次完整公共版本视图。"""
+        reader = WorkspaceVersionReader(
+            self._tree, self._backend, self._coordinator, self._manifest
+        )
+        return await reader.read(request_id)
 
     async def current_integration_head(self) -> str | None:
         """当前集成线头；引用缺失返回 None。"""

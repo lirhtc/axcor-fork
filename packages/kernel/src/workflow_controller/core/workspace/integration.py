@@ -312,18 +312,22 @@ class IntegrationCoordinator:
         first_parent = parent.strip().split(" ", 1)[0] if parent.strip() else ""
         return CommitFacts(parent=first_parent, message=message) if first_parent else None
 
-    async def line_integration_order(self, head: str) -> list[tuple[str, str]]:
-        """沿集成线首父链解析集成序：[(作用域, 集成提交)]，按时间正序。
-
-        集成与保留者重放的线提交信息都以「integrate <作用域>」开头，
-        换序重放按此序进行可复现的冲突检查序列。
-        """
+    async def version_history(self, head: str) -> tuple[tuple[str, str | None], ...]:
+        """沿首父链读取版本和产生版本的写者，保留没有写者的基线与目录提交。"""
         subjects = await self._first_parent_subjects(head)
-        reversed_pairs: list[tuple[str, str]] = []
-        for commit, subject in reversed(subjects):
-            if subject.startswith("integrate "):
-                reversed_pairs.append((subject.removeprefix("integrate ").strip(), commit))
-        return reversed_pairs
+        return tuple(
+            (
+                commit,
+                subject.removeprefix("integrate ").strip()
+                if subject.startswith("integrate ")
+                else None,
+            )
+            for commit, subject in reversed(subjects)
+        )
+
+    async def line_integration_order(self, head: str) -> list[tuple[str, str]]:
+        """按发布时间取出实际产生新版本的作用域。"""
+        return [(scope, version) for version, scope in await self.version_history(head) if scope]
 
     async def first_parent_commits(self, head: str) -> set[str]:
         """集成线首父链上的全部提交（含 head 与基线种子）。"""
