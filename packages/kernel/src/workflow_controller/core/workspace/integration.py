@@ -397,15 +397,44 @@ class IntegrationCoordinator:
             ).strip()
         return new_head
 
-    async def advance_root_checkout(self, root_checkout: Path, new_head: str) -> None:
-        """把集成线引用与根检出推进到指定提交（reset 落地步，幂等）。
-
-        root_checkout 须取根记录的检出落点：检出同步写私有仓共享索引，
-        落到别处会覆盖根检出的索引状态。
-        """
-        await self._run_repo_git(["update-ref", ROOT_INTEGRATION_REF, new_head])
+    async def publish_retraction(
+        self,
+        root_checkout: Path,
+        old: str,
+        new: str,
+        specs: Sequence[str],
+        *,
+        recovering: bool = False,
+    ) -> None:
+        """仅切换预期旧头；若崩溃时已切换，核实索引后只补检出。"""
         target = WorkspaceTarget(path=root_checkout, separated_env=True)
-        await self._run_target_git(target, ["read-tree", "-u", "--reset", new_head])
+        actual = await self._repository.resolve_ref(ROOT_INTEGRATION_REF)
+        if recovering and actual == new:
+            await self.finish_checkout(target, old, new, specs)
+            return
+        if actual != old:
+            raise IntegrationCoordinatorError("撤回前公共头已变化")
+        await self._verify_checkout(target, old, specs)
+        if old == new:
+            return
+        await self._compare_and_swap(target, MergeCandidate(old, new, ()))
+        await self.advance_root_checkout(root_checkout, new)
+        await self._verify_checkout(target, new, specs)
+
+    async def advance_root_checkout(self, root_checkout: Path, new_head: str) -> None:
+        """同步已切换的公共头，双树检出遇到并发文件改动时拒绝覆盖。"""
+        target = WorkspaceTarget(path=root_checkout, separated_env=True)
+        if await self._repository.resolve_ref(ROOT_INTEGRATION_REF) != new_head:
+            raise IntegrationCoordinatorError("检出前公共头已变化")
+        index = (await self._run_target_git(target, ["write-tree"])).strip()
+        if (
+            not any(root_checkout.iterdir())
+            and index == (await self._run_repo_git(["rev-parse", f"{new_head}^{{tree}}"])).strip()
+        ):
+            # 单会话内部根目录首次物化，复用的索引已是目标树。
+            await self._run_target_git(target, ["checkout-index", "--all"])
+        else:
+            await self._run_target_git(target, ["read-tree", "-u", "-m", index, new_head])
 
     async def commit_pending_state(
         self,

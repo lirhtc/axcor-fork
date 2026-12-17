@@ -33,7 +33,7 @@ __all__ = [
 ]
 
 from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -77,6 +77,7 @@ from workflow_controller.core.workspace.scope_tree import (
     ScopeState,
 )
 from workflow_controller.core.workspace.versions import WorkspaceVersionReader
+from workflow_controller.plugin._lineage import IncompleteHistoryError, legacy_planner
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
@@ -94,6 +95,7 @@ if TYPE_CHECKING:
         WorkspaceRepository,
     )
     from workflow_controller.core.workspace.scope_tree import ScopeRecord, ScopeTree
+    from workflow_controller.plugin._lineage import RetractionPlan, RetractionPlanner
     from workflow_controller.plugin._workspace_versions import WorkspaceVersions
 
 # 后台写进程排空钩子：入参为作用域标识
@@ -143,6 +145,7 @@ class _RetractionPlan:
 
     invalidated: list[ScopeRecord]
     preserved: list[ReplayStep]
+    versions: WorkspaceVersions | None = None
 
 
 @dataclass(frozen=True)
@@ -354,6 +357,22 @@ class WorkspaceManager:
         根检出（落点取根记录的检出引用），根代次只随线动、失效作用域废
         弃随后落账、操作日志落定。
         """
+        return await self.retract_with_planner(
+            planner=legacy_planner,
+            targets=targets,
+            expected_root_epoch=expected_root_epoch,
+            client_op_id=client_op_id,
+        )
+
+    async def retract_with_planner(
+        self,
+        *,
+        planner: RetractionPlanner,
+        targets: Sequence[RetractTarget],
+        expected_root_epoch: int,
+        client_op_id: str,
+    ) -> IntegrationLineRetracted:
+        """先处理幂等与资源校验，再向纯策略传入只读事实。"""
         root_id = self._tree.root_scope_id
         if root_id is None:
             raise WorkspaceManagerError("作用域树尚未建立根作用域")
@@ -364,15 +383,64 @@ class WorkspaceManager:
             return replayed
         await self._tree.require_root_epoch(expected_root_epoch)
         context = await self._require_retract_context(targets, root_id)
-        plan = await self._plan_retraction(
-            [target.scope_id for target in targets], context.order_pairs, context.retract_commit
-        )
+        if len(targets) == 1:
+            facts = await self.read_versions(client_op_id)
+            if not facts.matches(client_op_id, expected_root_epoch, context.head):
+                raise WorkspaceManagerError("工作区读取结果已失效")
+            try:
+                selected = planner(
+                    facts, tuple((target.scope_id, target.base_commit) for target in targets)
+                )
+            except IncompleteHistoryError as exc:
+                raise WorkspaceManagerError(str(exc)) from exc
+            plan = await self._bind_selection(facts, selected, context)
+        else:
+            plan = await self._plan_retraction(
+                [target.scope_id for target in targets], context.order_pairs, context.retract_commit
+            )
         return await self._apply_retraction(
             context,
             plan,
             expected_root_epoch=expected_root_epoch,
             client_op_id=client_op_id,
         )
+
+    async def _bind_selection(
+        self,
+        facts: WorkspaceVersions,
+        selected: RetractionPlan,
+        context: _RetractionContext,
+    ) -> _RetractionPlan:
+        """检查策略不能重用旧结果、越过资源边界或用不同版本替代已封存成果。"""
+        if (
+            not facts.matches(selected.request_id, selected.expected_epoch, selected.expected_head)
+            or selected.restore != context.retract_commit
+        ):
+            raise WorkspaceManagerError("撤回计划与当前工作区版本不符")
+        seen: set[str] = set()
+        invalidated = []
+        for scope_id, epoch in selected.invalidated:
+            writer = facts.writer(scope_id)
+            if scope_id in seen or not writer or writer.epoch != epoch:
+                raise WorkspaceManagerError(f"失效副本无效：{scope_id}")
+            invalidated.append(await self._tree.require_scope_epoch(scope_id, epoch))
+            seen.add(scope_id)
+        if any(scope not in seen for scope, _ in context.canonical_targets):
+            raise WorkspaceManagerError("应用计划遗漏撤回目标")
+        preserved = []
+        for source in selected.replay:
+            writer = facts.writer(source.scope_id)
+            if (
+                source.scope_id in seen
+                or not writer
+                or not writer.settled
+                or (writer.epoch, writer.base, writer.source)
+                != (source.epoch, source.base, source.source)
+            ):
+                raise WorkspaceManagerError(f"重放来源不匹配：{source.scope_id}")
+            seen.add(source.scope_id)
+            preserved.append(ReplayStep(source.scope_id, source.base, source.source))
+        return _RetractionPlan(invalidated, preserved, facts)
 
     async def commit_scope_terminal(self, scope_id: str) -> tuple[str, str]:
         """闸门内提交作用域未提交状态为终态执行态，返回提交与分支。
@@ -551,7 +619,13 @@ class WorkspaceManager:
         if root_id is None:
             raise WorkspaceManagerError(f"作用域树尚未建立根作用域：{operation.client_op_id}")
         root_checkout = self._target_for(await self._require_scope(root_id)).path
-        await self._coordinator.advance_root_checkout(root_checkout, new_head)
+        await self._coordinator.publish_retraction(
+            root_checkout,
+            operation.expected_old_head,
+            new_head,
+            self._manifest.git_diff_restriction_specs(),
+            recovering=True,
+        )
         # 线未动（已记新头即旧头）的回退不推进根代次；根行已是推进后的代次即已补账
         line_moved = new_head != operation.expected_old_head
         if line_moved:
@@ -978,7 +1052,18 @@ class WorkspaceManager:
         client_op_id: str,
     ) -> IntegrationLineRetracted:
         """根闸门内执行回退：复核后落意图，构造新线并推进引用与根检出，推进根代次，废弃失效集后收尾。"""
-        async with self._quiesced(context.root.scope_id):
+        async with AsyncExitStack() as gates:
+            if plan.versions is not None:
+                for writer in plan.invalidated:
+                    for child in reversed(await self._tree.list_descendants(writer.scope_id)):
+                        if child.state in (ScopeState.ACTIVE, ScopeState.AWAITING_INTEGRATION):
+                            await gates.enter_async_context(self._quiesced(child.scope_id))
+                    await gates.enter_async_context(self._quiesced(writer.scope_id))
+            await gates.enter_async_context(self._quiesced(context.root.scope_id))
+            if plan.versions is not None and plan.versions != await self.read_versions(
+                client_op_id
+            ):
+                raise WorkspaceManagerError("写者静止后工作区版本已变化")
             await self._recheck_in_gate(
                 context.checkout, head=context.head, expected_root_epoch=expected_root_epoch
             )
@@ -991,8 +1076,20 @@ class WorkspaceManager:
                 metadata=_retract_metadata(context, plan),
             )
             new_head = await self._build_retracted_line(context, plan, client_op_id=client_op_id)
+            try:
+                await self._recheck_in_gate(
+                    context.checkout, head=context.head, expected_root_epoch=expected_root_epoch
+                )
+            except Exception:
+                await self._oplog.abandon(client_op_id)
+                raise
             await self._oplog.record_new_head(client_op_id, new_head)
-            await self._coordinator.advance_root_checkout(context.checkout, new_head)
+            await self._coordinator.publish_retraction(
+                context.checkout,
+                context.head,
+                new_head,
+                self._manifest.git_diff_restriction_specs(),
+            )
             new_root_epoch = await self._advance_epoch_after_retract(
                 new_head, context.head, expected_root_epoch=expected_root_epoch
             )
@@ -1246,7 +1343,10 @@ class WorkspaceManager:
             yield
         finally:
             gate.resume_running()
-            await self._tree.set_gate_state(scope_id, ScopeGateState.RUNNING)
+            # 废弃换代时记录已经回到 RUNNING，不能再次迁移。
+            current = await self._require_scope(scope_id)
+            if current.gate_state is not ScopeGateState.RUNNING:
+                await self._tree.set_gate_state(scope_id, ScopeGateState.RUNNING)
 
     async def _drain_background_writers(self, scope_id: str) -> None:
         """无注入钩子时视为无后台写进程。"""

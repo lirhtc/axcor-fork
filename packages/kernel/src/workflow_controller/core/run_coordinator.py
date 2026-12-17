@@ -108,6 +108,7 @@ from workflow_controller.core.workspace.manager import (
     ScopeQuiesceFailedError,
 )
 from workflow_controller.core.workspace.tree_runtime import WorkspaceTreeRuntime, load_tree_config
+from workflow_controller.plugin._lineage import RetractionPlannerProvider, legacy_planner
 from workflow_controller.plugin.run_driver import (
     START_LIKE_ACTIONS,
     AllSessionsTerminal,
@@ -1942,7 +1943,13 @@ class RunCoordinator:
             return
         try:
             targets = await self._collect_retract_targets(tree, action.targets)
-            result = await tree.manager.retract_integration_line(
+            planner = (
+                rt.driver.workspace_planner
+                if isinstance(rt.driver, RetractionPlannerProvider)
+                else legacy_planner
+            )
+            result = await tree.manager.retract_with_planner(
+                planner=planner,
                 targets=targets,
                 expected_root_epoch=action.expected_root_epoch,
                 client_op_id=action.client_op_id,

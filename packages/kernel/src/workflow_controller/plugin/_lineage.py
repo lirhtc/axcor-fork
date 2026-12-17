@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from workflow_controller.plugin._workspace_versions import WorkspaceVersions, WriterVersion
@@ -134,4 +134,24 @@ def select_retraction(
     replay = order_replay(facts, restore, set(invalidated))
     return RetractionPlan(
         facts.request_id, facts.head, facts.root_epoch, restore, tuple(invalidated.items()), replay
+    )
+
+
+@runtime_checkable
+class RetractionPlannerProvider(Protocol):
+    """可选的应用扩展，不改变既有 RunDriver 方法。"""
+
+    @property
+    def workspace_planner(self) -> RetractionPlanner: ...
+
+
+def legacy_planner(
+    facts: WorkspaceVersions, targets: tuple[tuple[str, str], ...]
+) -> RetractionPlan:
+    """独立使用工作区或旧插件未提供策略时，沿用首次发布判据。"""
+    return select_retraction(
+        facts,
+        targets,
+        restore=restore_version(facts, targets),
+        pivots=first_publications(facts, targets),
     )

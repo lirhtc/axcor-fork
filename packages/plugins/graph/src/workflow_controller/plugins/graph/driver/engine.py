@@ -116,6 +116,7 @@ from workflow_controller.plugins.graph.driver.activity import (
 from workflow_controller.plugins.graph.driver.resume_ops import GraphResumeController
 from workflow_controller.plugins.graph.driver.rollback_ops import GraphRollbackController
 from workflow_controller.plugins.graph.driver.state import MAX_FAILURE_REASON_CHARS, GraphState
+from workflow_controller.plugins.graph.driver.workspace_plan import GraphRollbackPlanner
 from workflow_controller.plugins.graph.template import render
 
 if TYPE_CHECKING:
@@ -129,6 +130,8 @@ logger = logging.getLogger(__name__)
 
 class GraphDriver:
     """graph-yaml@1 正规驱动：decide 产出动作；状态写入经宿主同步 checkpoint。"""
+
+    workspace_planner = GraphRollbackPlanner()
 
     def __init__(
         self,
