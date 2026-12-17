@@ -52,6 +52,7 @@ from workflow_controller.core.checkpoints import (
     IDX_SCOPE_CHECKPOINTS_SCOPE_DDL,
     SCOPE_CHECKPOINTS_DDL,
 )
+from workflow_controller.core.resource_groups import ResourceGroup, ensure_resource_groups
 from workflow_controller.core.status_maps import (
     NON_TERMINAL_STATUSES,
     TERMINAL_STATUSES,
@@ -554,6 +555,32 @@ class RunStore:
         """
         return await asyncio.to_thread(self._discard_affiliation_locked, session_id, delete_roster)
 
+    async def resource_group(self, run_id: str) -> ResourceGroup:
+        return await asyncio.to_thread(self._resource_group_locked, run_id)
+
+    def _resource_group_locked(self, run_id: str) -> ResourceGroup:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT g.group_id, r.max_parallel FROM resource_groups g"
+                " JOIN runs r USING(run_id) WHERE g.run_id = ?",
+                (run_id,),
+            ).fetchone()
+        if row is None:
+            raise RunNotFoundError(run_id)
+        return ResourceGroup(row["group_id"], run_id, row["max_parallel"])
+
+    async def group_session_ids(self, group_id: str) -> list[str]:
+        return await asyncio.to_thread(self._group_session_ids_locked, group_id)
+
+    def _group_session_ids_locked(self, group_id: str) -> list[str]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT s.session_id FROM resource_groups g JOIN run_sessions s USING(run_id)"
+                " WHERE g.group_id = ? ORDER BY s.attached_at, s.session_id",
+                (group_id,),
+            ).fetchall()
+        return [row["session_id"] for row in rows]
+
     async def list_session_ids(self, run_id: str) -> list[str]:
         """run 名下成员 session id（按 attached_at 序；全行读走 list_run_sessions）。"""
         return await asyncio.to_thread(self._list_session_ids_locked, run_id)
@@ -659,6 +686,7 @@ class RunStore:
             raise RuntimeError("连接未初始化：_init_db 仅应经 _connect 抵达")
         self._ensure_schema(conn)
         conn.execute(IDX_RUN_SESSIONS_NATIVE_DDL)
+        ensure_resource_groups(conn)
         conn.execute(_SESSION_COPIES)
         conn.execute(_BIND_COPIES, (None, None))
         self._ensure_wal(conn)

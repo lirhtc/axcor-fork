@@ -44,6 +44,7 @@ from workflow_controller.core.checkpoints import (
 )
 from workflow_controller.core.program_packager import ProgramPackager
 from workflow_controller.core.program_store import FileProgramStore, ProgramStore
+from workflow_controller.core.resource_groups import ResourceGroupManager
 from workflow_controller.core.run_coordinator_helpers import (
     LoopState as LoopState,
 )
@@ -613,6 +614,7 @@ class RunCoordinator:
         )
         self._workflows = self._host.workflows
         self._programs: ProgramStore = FileProgramStore(self.run_data_root, ProgramPackager())
+        self.groups = ResourceGroupManager(run_store)
         self._group_control = _GroupControlEngine(self)
         self._admission = _AdmissionGate(self)
         self._terminal = _TerminalSequencer(self, self._host)
@@ -1082,7 +1084,7 @@ class RunCoordinator:
 
     async def list_run_session_ids(self, run_id: str) -> list[str]:
         """run 成员 session id 清单。"""
-        return await self._run_store.list_session_ids(run_id)
+        return await self.groups.members(run_id)
 
     async def set_session_paused_by(
         self, run_id: str, session_id: str, paused_by: str | None
@@ -1382,7 +1384,7 @@ class RunCoordinator:
         run = await self._run_store.get(run_id)
         if run.kind != RunKind.CONTAINER or run.status in TERMINAL_STATUSES:
             return
-        session_ids = await self._run_store.list_session_ids(run_id)
+        session_ids = await self.groups.members(run_id)
         final = self._ghost_final if ghost_recalc else self._orch.is_terminal
         # 重启窗内的终态是瞬态（session 平面直通重启的 stop→重激活之间），不计收口
         if all(final(sid) and not self._orch.is_restarting(sid) for sid in session_ids):
