@@ -16,10 +16,14 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Protocol
+import contextlib
+from typing import TYPE_CHECKING, Any, Protocol
+
+from workflow_controller.core.status_maps import TERMINAL_STATUSES, next_pause_gear
+from workflow_controller.plugin.run_driver import ControlKind, ControlNotification
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from workflow_controller.core.run_coordinator import RunCoordinator, RunRuntime
     from workflow_controller.core.runs import RunRecord
@@ -54,3 +58,29 @@ class WorkflowControls:
         await self._coord.drain_run_process_spawns(run_id, self._timeout())
         await self._coord.kill_run_processes(run_id)
         return await self._controls.gated_run(run_id)
+
+    async def resume(self, run_id: str, payload: Mapping[str, Any] | None = None) -> RunRecord:
+        """先查暂停原因和成员资格，再开准入，最后投递原恢复内容。"""
+        coord = self._coord
+        run = await self._controls.gated_run(run_id)
+        if run.status in TERMINAL_STATUSES:
+            return run
+        status, reason = next_pause_gear("resume_run", run.status, run.pause_reason)
+        rt = coord.get_runtime(run_id)
+        plan = []
+        for row in await coord.list_run_session_rows(run_id):
+            if row.paused_by == "run":
+                retired = await coord.copy_retired(run_id, row.session_id)
+                plan.append((row.session_id, retired))
+        await coord.apply_pause_state(run_id, rt, status, reason)
+        for sid, retired in plan:
+            if not retired and coord.session_is_resumable(sid):
+                try:
+                    await coord.resume_session(sid)
+                except Exception:
+                    continue  # 失败保留原暂停记录，允许再次请求
+            with contextlib.suppress(Exception):
+                await coord.set_session_paused_by(run_id, sid, None)
+        if rt is not None:
+            coord.notify_run(run_id, ControlNotification(kind=ControlKind.RESUMED, payload=payload))
+        return await coord.get_run(run_id)

@@ -203,36 +203,6 @@ class _GroupControlEngine:
         self.emit_paused(run_id, rt, {"reason": reason})
         return await self.gated_run(run_id)
 
-    async def resume_run(self, run_id: str, payload: Mapping[str, Any] | None = None) -> RunRecord:
-        """恢复：仅受理用户档（auth 档未恢复时拒绝）；挂起过的 session 恢复、组暂停账全量清。
-
-        payload 随 RESUMED 通知透传给驱动（外部答复等恢复上下文）。从未挂
-        起的 'run' 记账（驱动路受理不挂 session，恢复时仍在跑或已落终态）
-        仅清账——组暂停窗已结束，残留会让「组暂停压住」与事实漂移。
-        """
-        coord = self._coord
-        run = await self.gated_run(run_id)
-        if run.status in TERMINAL_STATUSES:
-            return run  # 终态重复控制 = no-op
-        status, reason = next_pause_gear("resume_run", run.status, run.pause_reason)
-        rt = coord.get_runtime(run_id)
-        await coord.apply_pause_state(run_id, rt, status, reason)
-        for row in await coord.list_run_session_rows(run_id):
-            if row.paused_by != "run":
-                continue  # 用户手动暂停的照旧跳过、不代劳
-            if coord.session_is_resumable(row.session_id) and not await coord.copy_retired(
-                run_id, row.session_id
-            ):
-                try:
-                    await coord.resume_session(row.session_id)
-                except Exception:
-                    continue  # 恢复失败保留记账，下次 resume 重试
-            with contextlib.suppress(Exception):
-                await coord.set_session_paused_by(run_id, row.session_id, None)
-        if rt is not None:
-            coord.notify_run(run_id, ControlNotification(kind=ControlKind.RESUMED, payload=payload))
-        return await coord.get_run(run_id)
-
     async def stop_run(self, run_id: str) -> RunRecord:
         """终态控制：受理即取得终态裁决权；run 任务收尾轮后统一走终态序列。"""
         coord = self._coord
@@ -710,7 +680,7 @@ class RunCoordinator:
 
     async def resume_run(self, run_id: str, payload: Mapping[str, Any] | None = None) -> RunRecord:
         """恢复 run（经组控引擎）；payload 随 RESUMED 通知透传给驱动。"""
-        return await self._group_control.resume_run(run_id, payload)
+        return await self._workflow_controls.resume(run_id, payload)
 
     async def stop_run(self, run_id: str) -> RunRecord:
         """终态控制：受理即取得终态裁决权，其后的驱动裁决不再落账。"""
