@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     import sqlite3
     from collections.abc import Awaitable, Callable
 
+    from workflow_controller.core.control_leases import ControlLeases
     from workflow_controller.core.run_coordinator_helpers import RunRuntime
 
 
@@ -69,6 +70,13 @@ class ResourceGroupManager:
     def __init__(self, state: StateStore) -> None:
         self._state = state
         self._paused: set[str] = set()
+        self.leases: ControlLeases | None = None
+
+    def bind_leases(self, leases: ControlLeases) -> None:
+        """Opt in at trusted host assembly, never via the public control API."""
+        if self.leases is not None and self.leases is not leases:
+            raise RuntimeError("lease service already bound")
+        self.leases = leases
 
     def pause_admission(self, run_id: str) -> None:
         self._paused.add(run_id)
@@ -77,7 +85,9 @@ class ResourceGroupManager:
         self._paused.discard(run_id)
 
     def admission_open(self, run_id: str) -> bool:
-        return run_id not in self._paused
+        return run_id not in self._paused and (
+            self.leases is None or self.leases.admission_open(run_id)
+        )
 
     def can_start(
         self, rt: RunRuntime, terminal: Callable[[str], bool], replacing: str | None
