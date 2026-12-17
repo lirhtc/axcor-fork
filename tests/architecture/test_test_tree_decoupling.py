@@ -29,7 +29,6 @@ _TESTS = ROOT / "tests"
 # 内核测试住 packages/kernel/kernel_tests，插件测试随包，共享基建住仓根 tests/
 _KERNEL_TESTS_PACKAGE = ROOT / "packages" / "kernel" / "kernel_tests"
 _PLUGINS_PACKAGE_ROOT = ROOT / "packages" / "plugins"
-_SHARED_TEST_DIRS = ("support", "architecture")
 
 # 内核测试声明的测试依赖插件（headless 验收驱动）
 _KERNEL_ALLOWED_PLUGINS = {"fake_driver"}
@@ -52,11 +51,8 @@ def _py_files_under(directory: Path) -> list[Path]:
 
 
 def _kernel_test_py_files() -> list[Path]:
-    """内核侧测试文件：包内测试根 + 仓根共享基建。"""
-    files = _py_files_under(_KERNEL_TESTS_PACKAGE)
-    for dirname in _SHARED_TEST_DIRS:
-        files.extend(_py_files_under(_TESTS / dirname))
-    return files
+    """与 export_subset 一致，检查内核包和完整的共享测试树。"""
+    return _py_files_under(_KERNEL_TESTS_PACKAGE) + _py_files_under(_TESTS)
 
 
 def _plugin_test_py_files() -> list[Path]:
