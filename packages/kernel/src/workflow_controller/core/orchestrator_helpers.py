@@ -152,30 +152,6 @@ def _hook_server_startup_error(host: str, port: int, exc: BaseException) -> str:
     )
 
 
-def _codex_worker_binding(
-    rotator: AuthRotator,
-    config: SessionConfig,
-    *,
-    native_session_id: str | None,
-    fresh: bool,
-) -> SubscriptionBinding | None:
-    """codex worker 的订阅绑定：下标合法、记录的家目录未变、不挂 CLI 包装。"""
-    provider_index = config.provider_index
-    if provider_index is None or not 0 <= provider_index < rotator.get_provider_count():
-        raise ValueError(f"invalid Codex provider index: {provider_index}")
-    binding = rotator.resolve_provider_binding(
-        provider_index,
-        recorded_home=None if fresh else config.codex_subscription_home,
-    )
-    subscription_home = str(binding.home) if binding is not None else None
-    existing_codex_session = not fresh and bool(native_session_id or config.codex_subscription_home)
-    if existing_codex_session and config.codex_subscription_home != subscription_home:
-        raise ValueError("Codex session belongs to a different authentication configuration")
-    if subscription_home and config.cli_wrapper:
-        raise ValueError("Codex ChatGPT subscription does not support CLI wrappers")
-    return binding
-
-
 def _subscription_limit_error(event: Event, scope: str) -> str:
     """订阅会话的限额失败原因：优先驱动带回的原始错误文本。"""
     raw_error = event.data.get("raw")

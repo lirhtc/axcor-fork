@@ -29,6 +29,7 @@ from uuid import uuid4
 
 from workflow_controller.config.settings import SessionConfig
 from workflow_controller.core.control_leases import guarded_effect
+from workflow_controller.driver.provider_resolver import ProviderResolver, QueryResult
 from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
 
 if TYPE_CHECKING:
@@ -312,7 +313,7 @@ class Session:
             model, driver_env = self.prepare_model_and_env(driver)
             self._resume_next = False
             self._driver = driver
-            driver_error = ""
+            result = ProviderResolver(self.config, self._auth_rotator).result()
             async for event in self._driver_events(
                 driver,
                 prompt,
@@ -328,7 +329,7 @@ class Session:
                 agent_name=getattr(self.config, "agent_name", "") or "",
                 **({"provider_binding": binding} if binding is not None else {}),
             ):
-                driver_error = await self._process_query_event(event, driver_error)
+                await self._process_query_event(event, result)
                 yield event
         except Exception as e:
             async for error_event in self._emit_query_error(e, iteration):
@@ -527,17 +528,7 @@ class Session:
 
     def resolve_query_binding(self) -> SubscriptionBinding | None:
         """Resolve and verify the typed provider binding for this session."""
-        binding = (
-            self._auth_rotator.resolve_provider_binding(
-                self.config.provider_index, recorded_home=self.config.codex_subscription_home
-            )
-            if self._auth_rotator is not None and self.config.provider_index is not None
-            else None
-        )
-        home = str(binding.home) if binding is not None else None
-        if home != self.config.codex_subscription_home:
-            raise ValueError("Codex session belongs to a different authentication configuration")
-        return binding
+        return ProviderResolver(self.config, self._auth_rotator).query_binding()
 
     def _reset_execution_segment(self) -> None:
         """按新执行段重置控制标志与状态：超时预算从零计，不沿用上一段耗时。"""
@@ -566,61 +557,29 @@ class Session:
             resume=resume_id,
         )
 
-    async def _process_query_event(self, event: Event, driver_error: str) -> str:
+    async def _process_query_event(self, event: Event, result: QueryResult) -> None:
+        """Apply standardized terminal results unless a user action owns the outcome."""
         self.last_activity = datetime.now(tz=UTC)
-        if event.event_type == EventType.ERROR:
-            driver_error = str(event.data.get("error", ""))
-        elif (
-            self.config.codex_subscription_home
-            and event.event_type == EventType.STEP_FINISH
-            and not event.data.get("is_error")
-        ):
-            driver_error = ""
-        reason = event.data.get("reason")
-        # 用户主动暂停/停止已拥有结局：被它杀掉的 driver 尾部残留的
-        # proc_exit 不得再改写成 failed（否则暂停会话无法按 paused 恢复）。
-        codex_proc_failed = (
-            reason == "proc_exit" and driver_error and bool(self.config.codex_subscription_home)
-        )
-        if codex_proc_failed and not self.pause_requested and not self.stop_requested:
-            reason = "error"
+        reason = result.observe(event)
+        if self.pause_requested or self.stop_requested:
+            return
         if event.event_type == EventType.ITERATION_END and reason in ("gate_failed", "error"):
             self.state = SessionState.IDLE if reason == "gate_failed" else SessionState.FAILED
             self.loop_status = "no"
             self.stop_reason = reason
-            self.last_error = driver_error or reason.replace("_", " ")
+            self.last_error = result.error or reason.replace("_", " ")
             await self.emit_outcome("failed")
-        return driver_error
 
     async def _apply_resolved_provider(self) -> None:
-        """auth_rotator 解析可用 provider 并同步 config（必要时通知回调）。"""
+        """Wait for the existing persistence callback after a provider change."""
         if self._auth_rotator is None or self.config.provider_index is None:
             return
         from workflow_controller.driver.factory import resolve_runtime
 
         runtime = resolve_runtime(getattr(self.config, "runtime", None))
-        provider_index = self._auth_rotator.resolve_available_provider(
-            self.config.provider_index,
-            runtime=getattr(self.config, "runtime", None),
-            recorded_home=self.config.codex_subscription_home,
-        )
-        if provider_index is None:
-            raise RuntimeError("No available provider for session")
-        provider = self._auth_rotator.get_provider(provider_index)
-        model_stale = not self.config.model_pinned and (
-            (bool(provider.model) and provider.model != self.config.model)
-            or (runtime == "codex_cli" and not provider.model and bool(self.config.model))
-        )
-        if provider_index != self.config.provider_index or model_stale:
-            self.config.provider_index = provider_index
-            if provider.model:
-                self.config.model = provider.model
-                self.config.model_pinned = False
-            elif runtime == "codex_cli" and not self.config.model_pinned:
-                self.config.model = ""
-                self.config.model_pinned = False
-            if self._provider_change_callback is not None:
-                await self._provider_change_callback(provider_index, self.config.model or "")
+        slot = ProviderResolver(self.config, self._auth_rotator).apply(runtime)
+        if slot is not None and self._provider_change_callback is not None:
+            await self._provider_change_callback(slot, self.config.model or "")
 
     async def _emit_query_error(self, e: Exception, iteration: int) -> AsyncIterator[Event]:
         """driver 异常收尾：置 IDLE、发 failed 结局、补 ERROR + ITERATION_END。"""

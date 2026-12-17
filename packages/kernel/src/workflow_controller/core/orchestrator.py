@@ -65,7 +65,6 @@ from workflow_controller.core.orchestrator_helpers import (
     _build_session_started_event,
     _build_session_state_changed_event,
     _build_stop_requested_event,
-    _codex_worker_binding,
     _decide_stage_feedback,
     _drain_runtime_tasks,
     _emit_capture_outcome,
@@ -110,6 +109,7 @@ from workflow_controller.driver.hooks import (
     DriverHooks,
     SubagentProgressBridge,
 )
+from workflow_controller.driver.provider_resolver import ProviderResolver
 from workflow_controller.event.event_bus import EventBus, InterceptResult
 from workflow_controller.event.type_registry import EventTypeRegistry
 from workflow_controller.hooks.adapter import HookPayloadAdapter
@@ -1592,22 +1592,16 @@ class Orchestrator:
         from workflow_controller.driver.factory import resolve_runtime
 
         runtime = resolve_runtime(config.runtime or self.config.runtime)
-        if config.provider_index is None and runtime == "codex_cli":
-            raise ValueError(f"worker runtime {runtime} requires a provider")
         rotator = self.auth_rotator
+        binding = ProviderResolver(config, rotator).worker_binding(
+            runtime, native_session_id=native_session_id, fresh=fresh
+        )
         if rotator is None:
-            if not fresh and config.codex_subscription_home:
-                raise ValueError("Codex subscription requires an auth rotator")
             return None
-        binding = None
         if config.provider_index is None:
             if rotator.get_provider_count() > 0:
                 raise ValueError(f"no provider matches worker runtime {runtime}")
         else:
-            if runtime == "codex_cli":
-                binding = _codex_worker_binding(
-                    rotator, config, native_session_id=native_session_id, fresh=fresh
-                )
             await rotator.ensure_provider_capability(
                 config.provider_index,
                 "worker",
