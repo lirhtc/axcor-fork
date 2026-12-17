@@ -19,17 +19,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
-import itertools
 import json
 import logging
-import os
-import signal
 from collections import deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any
 
 from workflow_controller.config.settings import LoopConfig, SessionConfig
+from workflow_controller.kernel.core.processes import ProcessManager
+from workflow_controller.kernel.core.timers import RunTimers
 from workflow_controller.plugin import run_driver
 from workflow_controller.plugin.run_driver import (
     ArtifactRead,
@@ -43,7 +42,7 @@ from workflow_controller.plugin.run_driver import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from workflow_controller.core.orchestrator import Orchestrator
     from workflow_controller.core.runs import RunStore
@@ -65,26 +64,6 @@ _RESERVED_OVERRIDES = frozenset(
 _HOST_INJECTED_CONFIG = frozenset(
     {"run_id", "role"}
 )  # 宿主注入字段：Start 侧组装后回填，Restart 侧部分更新前剔除
-
-
-class _ProcessHandle(Protocol):
-    """进程句柄的消费面约定：组杀用 pid、收尾 await wait()、读 stdout 采集输出。"""
-
-    pid: int
-    stdout: asyncio.StreamReader | None
-
-    def wait(self) -> Awaitable[int]:
-        raise NotImplementedError
-
-
-@dataclass
-class _ProcEntry:
-    """run 键进程注册表项（退出后保留 returncode 至 KillProcesses/清理）。"""
-
-    proc: _ProcessHandle
-    context: str | None = None
-    returncode: int | None = None
-    output_task: asyncio.Task[None] | None = None  # 输出采集任务（读 stdout 落库）
 
 
 @dataclass
@@ -118,20 +97,18 @@ class RunHost:
         self._supervised: dict[
             str, set[asyncio.Task[None]]
         ] = {}  # run_id → 在途出生/重启任务集（收尾扫掠前排空）
-        self._processes: dict[
-            str, dict[str, _ProcEntry]
-        ] = {}  # run_id → run 键进程注册表（spawn 落定后写入）
-        self._spawn_tasks: dict[
-            str, set[asyncio.Task[None]]
-        ] = {}  # run_id → 在途受监督 spawn 任务集
-        self._timers: dict[
-            str, dict[str, asyncio.TimerHandle]
-        ] = {}  # run_id → 在途定时器（runtime-only）
-        self._proc_seq = itertools.count(1)  # proc_id 计数器（派发时分配即返）
-        self._kill_marks: set[str] = set()  # 本面组杀的 proc_id——退出通知据此带 plane_killed 标记
-        self._proc_exit_sent: set[str] = (
-            set()
-        )  # 退出通知已发的 proc_id（组杀直发与采集任务收尾的去重）
+        self._processes = ProcessManager(
+            capture=self._automation_capture,
+            spawn_failed=self._handle_spawn_failure,
+            read_output=self._drain_proc_output,
+            settle=self._finalize_proc_exit,
+            notify_exit=self._notify_process_exit,
+            drain_timeout_s=STOP_DRAIN_TIMEOUT_S,
+            kill_grace_s=KILL_GRACE_S,
+        )
+        self._timers = RunTimers(
+            lambda rid, tid: self._notifier(rid, run_driver.TimerFired(timer_id=tid))
+        )
         self._dead_runs: set[str] = set()  # 已删除 run：残余输出采集不再对已删 run_id 落库
 
     @staticmethod
@@ -189,12 +166,6 @@ class RunHost:
         from workflow_controller.config.settings import SessionReviewerConfig
 
         return SessionReviewerConfig(**raw)
-
-    @staticmethod
-    def _signal_group(proc: _ProcessHandle, sig: int) -> None:
-        """向进程组发信号（setsid 组 id = pid；已退出则容忍）。"""
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-            os.killpg(proc.pid, sig)
 
     @staticmethod
     async def _drain_tasks(tasks: set[asyncio.Task[None]] | None, timeout_s: float) -> None:
@@ -289,14 +260,9 @@ class RunHost:
         输出经 ProcessOutput 通知流式回投、退出经 ProcessExit（带终局标记）
         回投；组杀（暂停/停止/超时清理）在退出标记上记 plane_killed。
         """
-        proc_id = f"p{next(self._proc_seq)}"
-        task = asyncio.create_task(
-            self._spawn_process(proc_id, run_id, cmd, cwd, env, context, stream),
-            name=f"run-proc:{run_id}",
+        return self._processes.start_process(
+            run_id, cmd, cwd, env=env, context=context, stream=stream
         )
-        self._spawn_tasks.setdefault(run_id, set()).add(task)
-        task.add_done_callback(functools.partial(self._drop_task, self._spawn_tasks, run_id))
-        return proc_id
 
     def forget_run(self, run_id: str) -> None:
         """登记已删除 run：残余输出采集不再对已删 run_id 落库。"""
@@ -305,80 +271,29 @@ class RunHost:
     def process_infos(self, run_id: str) -> list[ProcessInfo]:
         """run 名下进程的当前句柄视图（含已退出未清理项，returncode 标识）。"""
         return [
-            ProcessInfo(proc_id=proc_id, context=entry.context, returncode=entry.returncode)
-            for proc_id, entry in (self._processes.get(run_id) or {}).items()
+            ProcessInfo(proc_id=proc_id, context=context, returncode=returncode)
+            for proc_id, context, returncode in self._processes.process_infos(run_id)
         ]
 
     async def drain_process_spawns(self, run_id: str, timeout_s: float) -> None:
         """排空在途受监督 spawn 任务（kill 前置：注册表项在 spawn 落定后写入）。"""
-        await self._drain_tasks(self._spawn_tasks.get(run_id), timeout_s)
+        await self._processes.drain_process_spawns(run_id, timeout_s)
 
     async def kill_processes(self, run_id: str, context: str | None = None) -> None:
-        """杀 run 键进程组（SIGTERM→宽限→SIGKILL，竞态容忍；幂等）。
-
-        入口先排空在途受监督 spawn 任务：注册表项在 spawn 落定后才写入，
-        不排空则「已派发未落定」的进程不在注册表、kill 静默漏杀成孤儿。
-        受害者先记组杀标记，退出通知据此带 plane_killed（驱动区分组杀
-        与外部信号死亡，不凭 rc 符号推断）。
-        """
-        await self.drain_process_spawns(run_id, STOP_DRAIN_TIMEOUT_S)
-        entries = self._processes.get(run_id)
-        if not entries:
-            return
-        victims = [
-            (proc_id, entry)
-            for proc_id, entry in list(entries.items())
-            if context is None or entry.context == context
-        ]
-        for proc_id, entry in victims:
-            # 已退出的残留条目不再打标记——其退出通知早已发出，打了无人消费
-            if entry.returncode is None:
-                self._kill_marks.add(proc_id)
-        for _, entry in victims:
-            self._signal_group(entry.proc, signal.SIGTERM)
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(
-                asyncio.gather(*(e.proc.wait() for _, e in victims), return_exceptions=True),
-                timeout=KILL_GRACE_S,
-            )
-        for _, entry in victims:
-            self._signal_group(entry.proc, signal.SIGKILL)
-        receipts = await asyncio.gather(
-            *(e.proc.wait() for _, e in victims), return_exceptions=True
-        )
-        for (proc_id, entry), rc in zip(victims, receipts, strict=True):
-            # 孙进程 setsid 逃逸组杀仍握 stdout 写端时读循环永不 EOF——
-            # kill 回执直接发退出通知，驱动不被 stdout 排干门控（采集任务
-            # 收尾经去重幂等跳过）
-            if not isinstance(rc, BaseException):
-                entry.returncode = rc
-                self._notify_process_exit_once(run_id, proc_id, entry.context, rc)
-        for proc_id, _ in victims:
-            entries.pop(proc_id, None)
-        if not entries:
-            self._processes.pop(run_id, None)
+        """等待启动任务完成，再终止匹配的进程组。"""
+        await self._processes.kill_processes(run_id, context)
 
     def arm_timer(self, run_id: str, timer_id: str, delay_s: float) -> None:
-        """挂一次性定时器（runtime-only 不持久；同 id 重挂覆盖旧句柄）。"""
-        self.cancel_timer(run_id, timer_id)
-        loop = asyncio.get_running_loop()
-        self._timers.setdefault(run_id, {})[timer_id] = loop.call_later(
-            max(0.0, delay_s),
-            self._fire_timer,
-            run_id,
-            timer_id,
-        )
+        """挂一次性定时器，同 id 重挂覆盖旧句柄。"""
+        self._timers.arm_timer(run_id, timer_id, delay_s)
 
     def cancel_timer(self, run_id: str, timer_id: str) -> None:
-        """取消定时器（不存在或已触发 = 幂等 no-op）。"""
-        handle = self._timers.get(run_id, {}).pop(timer_id, None)
-        if handle is not None:
-            handle.cancel()
+        """幂等取消定时器。"""
+        self._timers.cancel_timer(run_id, timer_id)
 
     def cancel_run_timers(self, run_id: str) -> None:
-        """清 run 名下全部在途定时器（终态收尾用）。"""
-        for handle in self._timers.pop(run_id, {}).values():
-            handle.cancel()
+        """取消该 Run 所有未触发的定时器。"""
+        self._timers.cancel_run_timers(run_id)
 
     async def read_artifact(
         self,
@@ -577,45 +492,6 @@ class RunHost:
         )
         return SessionConfig(**fields)
 
-    async def _spawn_process(
-        self,
-        proc_id: str,
-        run_id: str,
-        cmd: str,
-        cwd: str,
-        env: Mapping[str, str] | None,
-        context: str | None,
-        stream: bool,
-    ) -> None:
-        """受监督 spawn 任务体：exec 落定即入注册表，输出采集转独立任务。"""
-        capture = await self._automation_capture(run_id, cmd, cwd, context)
-        try:
-            if cwd:
-                # run 工作目录是 agent 产物的家：首次使用即建（含 parents），
-                # bash 与后续成员不因目录缺席而失败
-                Path(cwd).mkdir(parents=True, exist_ok=True)
-            merged_env = dict(os.environ)
-            merged_env.update(env or {})
-            proc = await asyncio.create_subprocess_exec(
-                "bash",
-                "-c",
-                cmd,
-                cwd=cwd or None,
-                env=merged_env,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                start_new_session=True,
-            )
-        except Exception as e:
-            await self._handle_spawn_failure(run_id, proc_id, context, capture, e)
-            return
-        entry = _ProcEntry(proc=proc, context=context)
-        self._processes.setdefault(run_id, {})[proc_id] = entry
-        entry.output_task = asyncio.create_task(
-            self._collect_output(run_id, proc_id, entry, stream, capture),
-            name=f"run-proc-out:{run_id}:{proc_id}",
-        )
-
     async def _handle_spawn_failure(
         self,
         run_id: str,
@@ -646,33 +522,25 @@ class RunHost:
             ),
         )
 
-    async def _collect_output(
+    async def _drain_proc_output(
         self,
         run_id: str,
         proc_id: str,
-        entry: _ProcEntry,
+        context: str | None,
+        reader: asyncio.StreamReader | None,
         stream: bool,
-        capture: Any = None,
-    ) -> None:
-        """输出采集任务：按读块聚合落库（行级限流/尾部聚合），进程退出即回执。"""
-        stats = await self._drain_proc_output(run_id, proc_id, entry, stream)
-        await self._finalize_proc_exit(run_id, proc_id, entry, capture, stats)
-
-    async def _drain_proc_output(
-        self, run_id: str, proc_id: str, entry: _ProcEntry, stream: bool
     ) -> _StreamStats:
         """读尽 stdout 并按行落库；返回流式统计（异常只记日志不中断采集）。"""
         stats = _StreamStats()
         buf = b""
         overlong = False
-        reader = entry.proc.stdout
         try:
             if reader is not None:
                 buf, overlong = await self._pump_proc_reader(
-                    reader, run_id, proc_id, entry.context, stream, stats, buf, overlong
+                    reader, run_id, proc_id, context, stream, stats, buf, overlong
                 )
             if buf:
-                await self._ingest_lines(run_id, proc_id, entry.context, stream, stats, [buf])
+                await self._ingest_lines(run_id, proc_id, context, stream, stats, [buf])
         except Exception:
             logger.exception("run %s 进程 %s 输出采集异常", run_id, proc_id)
         return stats
@@ -730,42 +598,36 @@ class RunHost:
         self,
         run_id: str,
         proc_id: str,
-        entry: _ProcEntry,
+        context: str | None,
+        returncode: int,
         capture: Any,
         stats: _StreamStats,
     ) -> None:
-        """进程退出结算：自动化回执 + 退出事件落库 + ProcessExit 回执。"""
-        returncode = await entry.proc.wait()
-        entry.returncode = returncode
+        """退出时回写自动化回执和输出统计。"""
         await self._automation_outcome(
             capture,
             returncode == 0,
             returncode,
             incomplete=returncode < 0,
         )
-        await self._write_process_exit(run_id, proc_id, entry.context, returncode, stats=stats)
-        self._notify_process_exit_once(run_id, proc_id, entry.context, returncode)
+        await self._write_process_exit(run_id, proc_id, context, returncode, stats=stats)
 
-    def _notify_process_exit_once(
+    def _notify_process_exit(
         self,
         run_id: str,
         proc_id: str,
         context: str | None,
         returncode: int,
+        plane_killed: bool,
     ) -> None:
-        """进程退出通知单点（幂等）：组杀直发与采集任务收尾共用，只发一次。"""
-        if proc_id in self._proc_exit_sent:
-            return
-        self._proc_exit_sent.add(proc_id)
-        exit_mark = "plane_killed" if proc_id in self._kill_marks else None
-        self._kill_marks.discard(proc_id)
+        """将进程组的退出结果转换为驱动通知。"""
         self._notifier(
             run_id,
             ProcessExit(
                 proc_id=proc_id,
                 context=context,
                 returncode=returncode,
-                exit_mark=exit_mark,
+                exit_mark="plane_killed" if plane_killed else None,
             ),
         )
 
@@ -912,9 +774,3 @@ class RunHost:
     def _run_event_store(self) -> Any:
         """run 键事件的落库门面（单库直写）。"""
         return self._orch.event_router.default_store
-
-    def _fire_timer(self, run_id: str, timer_id: str) -> None:
-        """到期回调：出表后经通知 FIFO 回投（事件循环内同步安全）。"""
-        self._timers.get(run_id, {}).pop(timer_id, None)
-        # 经模块限定引用，避免与 graph engine 的同名动作导入形成整段重复
-        self._notifier(run_id, run_driver.TimerFired(timer_id=timer_id))

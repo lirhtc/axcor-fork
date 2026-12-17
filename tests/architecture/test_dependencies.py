@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import ast
+import sys
 import tokenize
 from collections import Counter
 from pathlib import Path
@@ -63,6 +64,44 @@ def test_forbidden_dependencies_match_exact_debt_baseline() -> None:
 def test_new_top_level_packages_require_role_registration() -> None:
     unregistered = unregistered_top_level_packages(kernel_package_root())
     assert not unregistered, f"Register package roles before adding them: {unregistered}"
+
+
+def test_kernel_core_only_imports_stdlib_and_itself() -> None:
+    """包括类型注解，内核原语也不能引用宿主、装配或具体适配器。"""
+    root = kernel_package_root() / "kernel" / "core"
+    for path in root.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                targets = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    assert node.level <= len(path.relative_to(root).parts), (path, node.lineno)
+                    continue
+                targets = [node.module or ""]
+            else:
+                continue
+            for target in targets:
+                assert target.partition(".")[0] in sys.stdlib_module_names or (
+                    target == "workflow_controller.kernel.core"
+                    or target.startswith("workflow_controller.kernel.core.")
+                ), (path, node.lineno, target)
+
+
+def test_application_does_not_bypass_prompt_writer() -> None:
+    """应用经宿主委托写入，禁止直接访问池、会话写入口或手动队列。"""
+    root = kernel_package_root()
+    for package in ("api", "core", "plugin"):
+        for path in (root / package).rglob("*.py"):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if not isinstance(node, ast.Attribute):
+                    continue
+                assert node.attr != "_manual_prompt_queue", (path, node.lineno)
+                if node.attr == "inject_prompt":
+                    assert ast.unparse(node.value) in {
+                        "self._orch",
+                        "orchestrator",
+                        "get_core_api(request).session",
+                    }, (path, node.lineno)
 
 
 def test_dynamic_imports_are_confined_to_the_plugin_loader() -> None:
@@ -189,6 +228,21 @@ def test_scanner_honors_python_source_encoding_declarations(tmp_path: Path) -> N
             "builtin-plugin-bypasses-service-ports",
         ),
         (
+            "workflow_controller/plugin/context.py",
+            "from workflow_controller.kernel.bootstrap import create_session_manager\n",
+            "plugin-sdk-imports-host-or-plugin-code",
+        ),
+        (
+            "workflow_controller/plugins/graph/plugin.py",
+            "from workflow_controller import kernel\n",
+            "builtin-plugin-bypasses-service-ports",
+        ),
+        (
+            "workflow_controller/kernel/bootstrap.py",
+            "from workflow_controller.api import CoreAPI\n",
+            "runtime-layer-imports-control-plane-or-plugin",
+        ),
+        (
             "workflow_controller/driver/__init__.py",
             "from workflow_controller.api import CoreAPI\n",
             "runtime-layer-imports-control-plane-or-plugin",
@@ -251,6 +305,12 @@ def test_each_dependency_rule_has_a_synthetic_red_case(
         (
             "workflow_controller/plugins/graph/events.py",
             "from workflow_controller.session.events import Event\n",
+        ),
+        (
+            "workflow_controller/kernel/bootstrap.py",
+            "from workflow_controller.core.orchestrator_helpers import _build_manual_prompt_event\n"
+            "from workflow_controller.event.event_bus import EventBus\n"
+            "from workflow_controller.session.manager import SessionPool\n",
         ),
         (
             "workflow_controller/driver/sample.py",

@@ -308,10 +308,8 @@ class TestProcessLifecycle:
             str(tmp_path),
             context="node=b1",
         )
-        while getattr(host, "_spawn_tasks").get("dead-run") or not getattr(host, "_processes").get(
-            "dead-run"
-        ):
-            await asyncio.sleep(0.01)
+        await host.drain_process_spawns("dead-run", 3)
+        assert host.process_infos("dead-run")
         await host.kill_processes("dead-run")
         assert so.event_router.events == []  # run_events 零残留行
 
@@ -388,19 +386,20 @@ class TestTerminalWindowSpawn:
         h = Harness(tmp_path, driver)
         host = getattr(h.coord, "_host")
         gate = asyncio.Event()
-        orig_spawn = getattr(host, "_spawn_process")
+        processes = getattr(host, "_processes")
+        orig_spawn = getattr(processes, "_spawn_process")
 
         async def gated_spawn(*args, **kwargs):
             await gate.wait()
             await orig_spawn(*args, **kwargs)
 
-        monkeypatch.setattr(host, "_spawn_process", gated_spawn)  # type: ignore[method-assign]
+        monkeypatch.setattr(processes, "_spawn_process", gated_spawn)  # type: ignore[method-assign]
         run_id = await h.start()
         for _ in range(500):
-            if getattr(host, "_spawn_tasks").get(run_id):
+            if getattr(processes, "_spawn_tasks").get(run_id):
                 break
             await asyncio.sleep(0.01)
-        assert getattr(host, "_spawn_tasks").get(run_id), "StartProcess 应已派发"
+        assert getattr(processes, "_spawn_tasks").get(run_id), "StartProcess 应已派发"
 
         async def _release() -> None:
             await asyncio.sleep(0.05)
@@ -457,6 +456,44 @@ class TestKillContract:
             await asyncio.sleep(0.01)
         raise AssertionError(f"进程 {proc_id} 未在时限内退出")
 
+    async def test_output_precedes_failed_batch_and_exit_is_settled_once(
+        self, tmp_path, monkeypatch
+    ):
+        """留住批写模拟采集滞后，组杀先回执，迟到的采集只落一条退出记录。"""
+        host, notes = self._host(tmp_path)
+        recorder = getattr(host, "_orch").event_router
+        entered, release = asyncio.Event(), asyncio.Event()
+        batches = []
+
+        async def write(rid, events, *, context):
+            """记录批写开始时已发出的通知，随后模拟落库失败。"""
+            batches.append((list(notes), events))
+            entered.set()
+            await release.wait()
+            raise OSError("batch")
+
+        monkeypatch.setattr(recorder, "store_run_events_batch", write)
+        proc_id = host.start_process("r", "echo ready", str(tmp_path))
+        assert proc_id == "p1"
+        async with asyncio.timeout(3):
+            await entered.wait()
+            manager = getattr(host, "_processes")
+            entry = getattr(manager, "_processes")["r"][proc_id]
+            await host.kill_processes("r")
+            assert len(notes) == 2
+            release.set()
+            await entry.output_task
+        assert batches == [
+            (
+                [ProcessOutput(proc_id=proc_id, line="ready")],
+                [("process_output", {"proc_id": proc_id, "line": "ready"})],
+            )
+        ]
+        assert len(notes) == 2 and isinstance(notes[1], ProcessExit)
+        assert notes[1].exit_mark == "plane_killed"
+        (row,) = recorder.rows("r", "process_exit")
+        assert row["tail"] == ["ready"]
+
     async def test_spawn_failure_marked(self, tmp_path, monkeypatch):
         host, notes = self._host(tmp_path)
 
@@ -472,7 +509,7 @@ class TestKillContract:
     async def test_plane_kill_marked(self, tmp_path):
         host, notes = self._host(tmp_path)
         pid = host.start_process("r2", "sleep 30", "/tmp", context="c")
-        while not getattr(host, "_processes").get("r2"):
+        while not host.process_infos("r2"):
             await asyncio.sleep(0.01)
         kill_task = asyncio.create_task(host.kill_processes("r2"))
         note = await self._exit_note(notes, pid)
@@ -493,7 +530,7 @@ class TestKillContract:
         dead = host.start_process("r4", "true", "/tmp", context="c")
         await self._exit_note(notes, dead)
         live = host.start_process("r4", "sleep 30", "/tmp", context="c")
-        while len(getattr(host, "_processes").get("r4") or {}) < 2:
+        while len(host.process_infos("r4")) < 2:
             await asyncio.sleep(0.01)
         kill_task = asyncio.create_task(host.kill_processes("r4"))
         note = await self._exit_note(notes, live)
@@ -507,15 +544,16 @@ class TestKillContract:
         """kill 入口排空在途 spawn：已派发未落定的进程不漏杀。"""
         host, notes = self._host(tmp_path)
         gate = asyncio.Event()
-        orig_spawn = getattr(host, "_spawn_process")
+        processes = getattr(host, "_processes")
+        orig_spawn = getattr(processes, "_spawn_process")
 
         async def gated_spawn(*args, **kwargs):
             await gate.wait()
             await orig_spawn(*args, **kwargs)
 
-        monkeypatch.setattr(host, "_spawn_process", gated_spawn)  # type: ignore[method-assign]
+        monkeypatch.setattr(processes, "_spawn_process", gated_spawn)  # type: ignore[method-assign]
         pid = host.start_process("r1", "sleep 30", "/tmp", context="c")
-        assert getattr(host, "_spawn_tasks").get("r1"), "spawn 应已派发未落定"
+        assert getattr(processes, "_spawn_tasks").get("r1"), "spawn 应已派发未落定"
 
         async def _release() -> None:
             await asyncio.sleep(0.05)
@@ -539,7 +577,7 @@ class TestKillContract:
             " & sleep 30"
         )
         pid = host.start_process("r7", cmd, str(tmp_path), context="c")
-        while not getattr(host, "_processes").get("r7") or not pidfile.exists():
+        while not host.process_infos("r7") or not pidfile.exists():
             await asyncio.sleep(0.01)
         kill_task = asyncio.create_task(host.kill_processes("r7"))
         note = await self._await_exit_with_timeout(notes, pid)
@@ -562,6 +600,32 @@ class TestKillContract:
 
 
 class TestTimers:
+    async def test_reset_cancel_and_rearm_from_callback(self, tmp_path):
+        """同键重设只触发新句柄，回调可立即重挂，其他 Run 不受影响。"""
+        fired = []
+        done = asyncio.Event()
+
+        def notify(rid, note):
+            """第一次触发时用相同的标识再次调度。"""
+            fired.append((rid, note, note.timer_id in timers[rid]))
+            if len(fired) == 1:
+                host.arm_timer(rid, note.timer_id, 0)
+            else:
+                done.set()
+
+        host = RunHost(FakeSO(tmp_path), None, None, notify, lambda rid: tmp_path, FakeBus())
+        timers = getattr(getattr(host, "_timers"), "_pending")
+        host.arm_timer("a", "t", 0)
+        old = timers["a"]["t"]
+        host.arm_timer("a", "t", -1)
+        assert old.cancelled()
+        host.arm_timer("b", "t", 0)
+        host.cancel_timer("b", "t")
+        host.cancel_timer("b", "t")
+        await asyncio.wait_for(done.wait(), 2)
+        assert fired == [("a", TimerFired(timer_id="t"), False)] * 2
+        assert "t" not in timers["a"]
+
     async def test_arm_fire_and_cancel(self, tmp_path):
         class TimerDriver(ProcDriver):
             def decide(self, world, notifications):
@@ -583,9 +647,8 @@ class TestTimers:
         status = await h.await_terminal(run_id)
         assert status == "completed"
         assert h.driver.timers == [TimerFired(timer_id="t1")]
-        assert (
-            getattr(getattr(h.coord, "_host"), "_timers") == {}
-        )  # t2 已取消，终态清理后无残留句柄
+        timers = getattr(getattr(h.coord, "_host"), "_timers")
+        assert getattr(timers, "_pending") == {}  # t2 已取消，终态清理后无残留句柄
 
 
 # ── 产物探测 ──────────────────────────────────────────────────────

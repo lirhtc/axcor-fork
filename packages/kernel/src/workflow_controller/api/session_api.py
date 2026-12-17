@@ -25,13 +25,19 @@ import logging
 import os
 import shutil
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO
 
 from workflow_controller.config.reviewer import resolve_reviewer_thinking
 from workflow_controller.config.settings import AppConfig, SessionConfig, SessionReviewerConfig
-from workflow_controller.core.runs import RunKind, RunNotFoundError
+from workflow_controller.core.use_cases.session_input import (
+    DirectWriteDeniedError,
+    DirectWritePolicy,
+    InjectPrompt,
+    SendMessage,
+)
 from workflow_controller.driver.anthropic_http import AnthropicHttpClient
 from workflow_controller.driver.opencode import _resolve_opencode_db_path
 from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
@@ -54,6 +60,15 @@ class WorkflowSessionOperationError(ValueError):
         )
 
 
+@contextmanager
+def _map_direct_write_error() -> Iterator[None]:
+    """将应用层拒绝转换为原 Python API 异常。"""
+    try:
+        yield
+    except DirectWriteDeniedError as exc:
+        raise WorkflowSessionOperationError(exc.session_id, exc.run_id) from exc
+
+
 @dataclass
 class ReviewerStartOverrides:
     """start session 时 reviewer 相关的覆盖项；None 表示跟随项目/全局配置。"""
@@ -68,6 +83,8 @@ class ReviewerStartOverrides:
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from workflow_controller.core.orchestrator import Orchestrator
 
 
@@ -515,6 +532,14 @@ class SessionAPI:
     def __init__(self, orchestrator: Orchestrator, config_path: Path | None = None) -> None:
         self._orch = orchestrator
         self._config_path = config_path
+        self._direct_write = DirectWritePolicy(
+            resolve=lambda sid: orchestrator.affiliation.resolve(sid),
+            get_run=lambda rid: orchestrator.run_store.get(rid),
+        )
+        self._inject_prompt = InjectPrompt(
+            self._direct_write, lambda sid, text: orchestrator.inject_prompt(sid, text)
+        )
+        self._send_message = SendMessage(self._direct_write, orchestrator)
 
     @staticmethod
     def list_opencode_sessions(directory: str = "") -> list[dict[str, Any]]:
@@ -1071,42 +1096,15 @@ class SessionAPI:
 
     async def inject_prompt(self, session_id: str, text: str) -> None:
         """注入手动 prompt，同时记录 LOG_MANUAL 事件。"""
-        await self._assert_session_writable(session_id)
-        await self._orch.inject_prompt(session_id, text)
+        with _map_direct_write_error():
+            await self._inject_prompt(session_id, text)
 
     # ── opencode session import ─────────────────────────────────────────
 
     async def send_message(self, session_id: str, text: str) -> bool:
         """中断活动查询后注入用户消息，并在原会话上恢复。"""
-        await self._assert_session_writable(session_id)
-        session = self._orch.pool.get(session_id)
-        if session is None:
-            # 同步 SQLite 读不上事件循环：经 Orchestrator 缝隙走线程池
-            await asyncio.to_thread(
-                self._orch.restore_session_from_store,
-                session_id,
-            )
-            session = self._orch.pool.get(session_id)
-        if session is None:
-            raise ValueError(f"session not found: {session_id}")
-        async with session.manual_prompt_guard():
-            was_running = session.is_query_active
-            # 运行中但没有活动查询的循环可能在等人工输入，只注入、不重启；
-            # 只有已暂停会话挂着的 task 才是排空超时留下的残留。
-            leftover_runtime = session.state.value == "idle" and self._orch.has_running_runtime(
-                session_id
-            )
-            if was_running or leftover_runtime:
-                drained = await self._orch.pause_session(session_id)
-                if not drained:
-                    raise RuntimeError(
-                        f"session {session_id} did not drain; prompt was not delivered"
-                    )
-            await self._orch.inject_prompt(session_id, text)
-            if was_running or session.state.value == "idle":
-                await self._orch.resume_session(session_id)
-                return True
-            return False
+        with _map_direct_write_error():
+            return await self._send_message(session_id, text)
 
     async def register_subagent_hint(
         self,
@@ -1514,15 +1512,8 @@ class SessionAPI:
 
     async def _assert_session_writable(self, session_id: str) -> None:
         """单一写者守卫：workflow 成员拒绝直通并指路 run 面；其余成员零改动放行。"""
-        aff = self._orch.affiliation.resolve(session_id)
-        if aff is None:
-            return
-        try:
-            run = await self._orch.run_store.get(aff.run_id)
-        except RunNotFoundError:
-            return  # 记录已无此 run：无 run 平面可指路，按无归属直通
-        if run.kind == RunKind.WORKFLOW:
-            raise WorkflowSessionOperationError(session_id, aff.run_id)
+        with _map_direct_write_error():
+            await self._direct_write.check(session_id)
 
     def _session_birth_traceback(
         self, session_id: str, session: object | None

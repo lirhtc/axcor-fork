@@ -306,7 +306,7 @@ async def _await_spawn(host: RunHost, run_id: str, timeout_s: float = 5.0) -> No
     """等 run 名下进程注册表出现条目。"""
     deadline = asyncio.get_running_loop().time() + timeout_s
     while asyncio.get_running_loop().time() < deadline:
-        if getattr(host, "_processes").get(run_id):
+        if host.process_infos(run_id):
             return
         await asyncio.sleep(0.01)
     raise AssertionError("进程未在时限内起动")
