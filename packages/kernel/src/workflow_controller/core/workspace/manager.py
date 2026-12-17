@@ -68,6 +68,7 @@ from workflow_controller.core.workspace.oplog import (
     SagaOperation,
     operation_marker,
 )
+from workflow_controller.core.workspace.revisions import ChangeRef, WorkspaceRevision
 from workflow_controller.core.workspace.scope_tree import (
     INITIAL_EPOCH,
     AbandonedScope,
@@ -353,13 +354,19 @@ class WorkspaceManager:
         单步 git 提交自身原子，崩溃间隙只产生孤儿提交、无账可错位，
         不入操作日志；检查点行由调用方在其后落账。
         """
-        return await self.commit_scope_state(scope_id, message=f"scope {scope_id} terminal state")
+        revision = await self.capture_revision(scope_id, message=f"scope {scope_id} terminal state")
+        return revision.checkpoint_fields()
 
     async def commit_scope_state(self, scope_id: str, *, message: str) -> tuple[str, str]:
         """闸门内提交作用域当前文件态：不入检查点的路径不落提交。
 
         返回提交与分支；检查点行由调用方在其后落账。
         """
+        revision = await self.capture_revision(scope_id, message=message)
+        return revision.checkpoint_fields()
+
+    async def capture_revision(self, scope_id: str, *, message: str) -> WorkspaceRevision:
+        """捕获当前文件版本，保留活动副本供验收继续写入。"""
         record = await self._require_scope(scope_id)
         if record.scope_kind is ScopeKind.ROOT:
             raise WorkspaceManagerError("根作用域无终态执行态提交")
@@ -375,7 +382,7 @@ class WorkspaceManager:
                 exclude_pathspecs=self._manifest.git_scope_commit_exclude_specs(),
                 message=message,
             )
-        return commit, branch
+        return WorkspaceRevision(scope_id, record.scope_epoch, commit, branch)
 
     async def abandon_scope(self, request: AbandonScope) -> ScopeAbandoned:
         """废弃作用域及后代：记录各自换代一次并落表，随后移除工作区。
@@ -693,25 +700,25 @@ class WorkspaceManager:
     ) -> ScopeIntegrated | ScopeIntegrationRejected:
         """双侧闸门内的集成段：落双侧未提交状态与意图，按协调器结果转冲突回执或落账收尾。"""
         record, parent = parties.record, parties.parent
-        writer_head, parent_head = await self._commit_integration_states(parties)
+        change = await self._seal(parties)
+        parent_head = await self._coordinator.commit_pending_state(
+            parties.parent_target,
+            exclude_pathspecs=self._parent_state_exclude_pathspecs(parent),
+            message=f"parent state before integrating {record.scope_id}",
+        )
         await self._oplog.begin(
             client_op_id=request.client_op_id,
             op_kind="integrate_scope",
             expected_old_head=parent_head,
-            scope_epoch=record.scope_epoch,
+            scope_epoch=change.scope_epoch,
             root_epoch=record.root_epoch,
-            metadata={
-                "scope_id": record.scope_id,
-                "parent_scope_id": parent.scope_id,
-                "writer_head": writer_head,
-                "integration_base_commit": parties.base_commit,
-            },
+            metadata={**change.log_fields(), "parent_scope_id": parent.scope_id},
         )
         outcome = await self._coordinator.integrate_writer(
-            writer_scope_id=record.scope_id,
+            writer_scope_id=change.scope_id,
             parent_scope_id=parent.scope_id,
-            base_commit=parties.base_commit,
-            writer_head=writer_head,
+            base_commit=change.base_commit,
+            writer_head=change.writer_head,
             parent_head=parent_head,
             parent_target=parties.parent_target,
             merge_pathspecs=self._manifest.git_diff_restriction_specs(),
@@ -723,19 +730,19 @@ class WorkspaceManager:
             return await self._reject_integration(request, parties, conflict=outcome)
         return await self._accept_integration(request, parties, outcome=outcome)
 
-    async def _commit_integration_states(self, parties: _IntegrationParties) -> tuple[str, str]:
-        """集成前先落双侧未提交状态：写者终态与父侧现状，返回各自的新头。"""
+    async def _seal(self, parties: _IntegrationParties) -> ChangeRef:
+        """双侧静止后封存验收结果，保留写者创建时的公共版本。"""
+        record = await self._tree.require_scope_epoch(
+            parties.record.scope_id, parties.record.scope_epoch
+        )
+        if record.state is not ScopeState.AWAITING_INTEGRATION:
+            raise WorkspaceManagerError(f"作用域不在待集成态：{record.scope_id}")
         writer_head = await self._coordinator.commit_pending_state(
             parties.writer_target,
             exclude_pathspecs=self._manifest.git_scope_commit_exclude_specs(),
             message=f"scope {parties.record.scope_id} terminal state",
         )
-        parent_head = await self._coordinator.commit_pending_state(
-            parties.parent_target,
-            exclude_pathspecs=self._parent_state_exclude_pathspecs(parties.parent),
-            message=f"parent state before integrating {parties.record.scope_id}",
-        )
-        return writer_head, parent_head
+        return ChangeRef(record.scope_id, record.scope_epoch, parties.base_commit, writer_head)
 
     async def _reject_integration(
         self,
