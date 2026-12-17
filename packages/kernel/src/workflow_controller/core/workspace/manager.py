@@ -24,6 +24,8 @@ git 操作经私有仓与集成协调器。
 from __future__ import annotations
 
 __all__ = [
+    "CopyRef",
+    "PublicRef",
     "RetractTarget",
     "ScopeQuiesceFailedError",
     "WorkspaceManager",
@@ -92,6 +94,23 @@ if TYPE_CHECKING:
 
 # 后台写进程排空钩子：入参为作用域标识
 BackgroundDrainHook = Callable[[str], Awaitable[None]]
+
+
+@dataclass(frozen=True)
+class CopyRef:
+    """活动副本的稳定标识，目录名和节点名都不构成引用。"""
+
+    root_scope_id: str
+    scope_id: str
+    scope_epoch: int
+
+
+@dataclass(frozen=True)
+class PublicRef:
+    """公共检出所在的树及其当前代次。"""
+
+    root_scope_id: str
+    root_epoch: int
 
 
 @dataclass(frozen=True)
@@ -416,6 +435,29 @@ class WorkspaceManager:
     async def get_scope(self, scope_id: str) -> ScopeRecord | None:
         """查询作用域记录行。"""
         return await self._tree.get_scope(scope_id)
+
+    async def artifact_directory(self, source: CopyRef | PublicRef, *, caller: str) -> Path:
+        """只解析明确指定的来源，不解释插件上下文，也不切换来源。"""
+        if self._tree.root_scope_id != source.root_scope_id:
+            raise WorkspaceManagerError("产物来源不属于当前工作区树")
+        if isinstance(source, PublicRef):
+            root = await self._require_scope(source.root_scope_id)
+            if root.root_epoch != source.root_epoch or not root.workspace_ref:
+                raise WorkspaceManagerError("公共区代次已变化或目录未登记")
+            return Path(root.workspace_ref)
+        scope = await self._require_scope(source.scope_id)
+        if (
+            scope.parent_scope_id is None
+            or scope.state is not ScopeState.ACTIVE
+            or scope.scope_epoch != source.scope_epoch
+            or not caller
+            or scope.owner_ref != caller
+            or not scope.workspace_ref
+            or "|" not in scope.workspace_ref
+        ):
+            raise WorkspaceManagerError(f"产物副本无效或无权读取：{source.scope_id}")
+        directory, _ = self._parse_workspace_ref(scope.workspace_ref)
+        return directory
 
     def restore_claims(self, scope_id: str, claims: tuple[str, ...]) -> None:
         """崩溃恢复后补登记作用域的声明写路径（出生声明的记录重建）。"""

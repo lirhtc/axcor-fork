@@ -95,7 +95,12 @@ from workflow_controller.core.workspace.claims import (
     WORKSPACE_CLAIM_REJECTED_EVENT,
     ClaimRejectedError,
 )
-from workflow_controller.core.workspace.manager import RetractTarget, ScopeQuiesceFailedError
+from workflow_controller.core.workspace.manager import (
+    CopyRef,
+    PublicRef,
+    RetractTarget,
+    ScopeQuiesceFailedError,
+)
 from workflow_controller.core.workspace.tree_runtime import WorkspaceTreeRuntime, load_tree_config
 from workflow_controller.plugin.run_driver import (
     START_LIKE_ACTIONS,
@@ -2071,10 +2076,15 @@ class RunCoordinator:
             if tree is None:
                 return None
             scope = await self._active_scope_of_node(tree, node_id)
+            source: CopyRef | PublicRef
             if scope is None or not scope.workspace_ref:
-                return None
-            # 工作区路径是工作区引用（路径|分支）的前段
-            return scope.workspace_ref.rpartition("|")[0]
+                root = await tree.manager.get_scope(tree.root_scope_id)
+                if root is None:
+                    return None
+                source = PublicRef(tree.root_scope_id, root.root_epoch)
+            else:
+                source = CopyRef(tree.root_scope_id, scope.scope_id, scope.scope_epoch)
+            return str(await tree.manager.artifact_directory(source, caller=node_id))
         except Exception as e:
             logger.warning(
                 "节点 %s 的产物读取基准目录解析失败，回落根检出：%s: %s",
