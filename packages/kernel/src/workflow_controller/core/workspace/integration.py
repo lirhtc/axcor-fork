@@ -56,7 +56,7 @@ from workflow_controller.core.workspace.repository import (
 
 if TYPE_CHECKING:
     import asyncio
-    from collections.abc import Sequence
+    from collections.abc import Awaitable, Callable, Sequence
     from pathlib import Path
 
     from workflow_controller.core.workspace.repository import WorkspaceRepository
@@ -108,6 +108,15 @@ class IntegrationSuccess:
     """一次成功集成的结果：父线新头与写者进入父树的路径清单。"""
 
     new_head: str
+    integrated_paths: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class MergeCandidate:
+    """尚未发布的候选，空合入的两个版本相同。"""
+
+    expected_head: str
+    candidate_head: str
     integrated_paths: tuple[str, ...]
 
 
@@ -186,7 +195,41 @@ class IntegrationCoordinator:
         parent_target: WorkspaceTarget,
         merge_pathspecs: Sequence[str],
         commit_message: str,
+        before_publish: Callable[[], Awaitable[None]] | None = None,
     ) -> IntegrationSuccess | IntegrationConflict:
+        """在父闸门内构造候选，再核实发布条件并同步目录。"""
+        candidate = await self.prepare_merge(
+            writer_scope_id=writer_scope_id,
+            parent_scope_id=parent_scope_id,
+            base_commit=base_commit,
+            writer_head=writer_head,
+            parent_head=parent_head,
+            merge_pathspecs=merge_pathspecs,
+            commit_message=commit_message,
+        )
+        if isinstance(candidate, IntegrationConflict):
+            return candidate
+        await self._verify_checkout(parent_target, parent_head, merge_pathspecs)
+        if before_publish is not None:
+            await before_publish()
+        if candidate.candidate_head != candidate.expected_head:
+            await self._compare_and_swap(parent_target, candidate)
+            await self.finish_checkout(
+                parent_target, candidate.expected_head, candidate.candidate_head, merge_pathspecs
+            )
+        return IntegrationSuccess(candidate.candidate_head, candidate.integrated_paths)
+
+    async def prepare_merge(
+        self,
+        *,
+        writer_scope_id: str,
+        parent_scope_id: str,
+        base_commit: str,
+        writer_head: str,
+        parent_head: str,
+        merge_pathspecs: Sequence[str],
+        commit_message: str,
+    ) -> MergeCandidate | IntegrationConflict:
         """按两档判定把写者的 merge 路径 diff 并入父树。
 
         公式：以写者建区基线为公共基准求双方限定路径集，不相交则构造
@@ -195,7 +238,7 @@ class IntegrationCoordinator:
         """
         writer_paths = await self.changed_paths(base_commit, writer_head, merge_pathspecs)
         if not writer_paths:
-            return IntegrationSuccess(new_head=parent_head, integrated_paths=())
+            return MergeCandidate(parent_head, parent_head, ())
         parent_paths = await self.changed_paths(base_commit, parent_head, merge_pathspecs)
         overlap = sorted(set(writer_paths) & set(parent_paths))
         if overlap and self._conflict_policy is ConflictPolicy.STRICT:
@@ -228,8 +271,12 @@ class IntegrationCoordinator:
                 writer_head,
                 parent_head,
             )
-        new_head = await self._advance_target_to_tree(parent_target, merged_tree, commit_message)
-        return IntegrationSuccess(new_head=new_head, integrated_paths=tuple(writer_paths))
+        new_head = (
+            await self._run_repo_git(
+                ["commit-tree", merged_tree, "-p", parent_head, "-m", commit_message]
+            )
+        ).strip()
+        return MergeCandidate(parent_head, new_head, tuple(writer_paths))
 
     async def changed_paths(self, base: str, head: str, pathspecs: Sequence[str]) -> list[str]:
         """求 base..head 限定路径集的变更路径（重命名按旧删新增计）。"""
@@ -452,15 +499,37 @@ class IntegrationCoordinator:
             return None, conflict_paths
         return tree, []
 
-    async def _advance_target_to_tree(
-        self, target: WorkspaceTarget, tree: str, message: str
-    ) -> str:
-        """把目标工作区推进到指定树并提交：索引与工作树一并同步。"""
-        await self._run_target_git(target, ["read-tree", "-u", "--reset", tree])
+    async def _compare_and_swap(self, target: WorkspaceTarget, candidate: MergeCandidate) -> None:
+        """引用不再是预期值时，Git 拒绝切换。"""
         await self._run_target_git(
-            target, ["commit", "--quiet", "--allow-empty", "--message", message]
+            target, ["update-ref", "HEAD", candidate.candidate_head, candidate.expected_head]
         )
-        return (await self._run_target_git(target, ["rev-parse", "HEAD"])).strip()
+
+    async def _verify_checkout(
+        self, target: WorkspaceTarget, expected: str, pathspecs: Sequence[str]
+    ) -> None:
+        """确认实际引用与受管目录一致，拒绝覆盖外来改动。"""
+        specs = [*pathspecs, *(_ROOT_RESERVED_EXCLUDES if target.separated_env else ())]
+        status = await self._run_target_git(target, ["status", "--porcelain", "--", *specs])
+        head = (await self._run_target_git(target, ["rev-parse", "HEAD"])).strip()
+        if head != expected or status.strip():
+            raise IntegrationCoordinatorError("父引用或工作区已变化，停止发布并保留现场")
+
+    async def finish_checkout(
+        self, target: WorkspaceTarget, old: str, new: str, pathspecs: Sequence[str]
+    ) -> None:
+        """切换后或重启时同步文件，未知索引或脏文件不能强制重置。"""
+        head = (await self._run_target_git(target, ["rev-parse", "HEAD"])).strip()
+        if head != new:
+            raise IntegrationCoordinatorError("父引用已变化，停止检出")
+        index = (await self._run_target_git(target, ["write-tree"])).strip()
+        new_tree = (await self._run_repo_git(["rev-parse", f"{new}^{{tree}}"])).strip()
+        if index != new_tree:
+            old_tree = (await self._run_repo_git(["rev-parse", f"{old}^{{tree}}"])).strip()
+            if index != old_tree:
+                raise IntegrationCoordinatorError("索引既非旧树也非新树，停止检出")
+            await self._run_target_git(target, ["read-tree", "-u", "-m", old, new])
+        await self._verify_checkout(target, new, pathspecs)
 
     async def _run_repo_git(
         self,

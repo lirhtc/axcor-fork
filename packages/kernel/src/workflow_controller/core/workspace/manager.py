@@ -132,6 +132,7 @@ class _IntegrationParties:
     base_commit: str
     writer_target: WorkspaceTarget
     parent_target: WorkspaceTarget
+    root_epoch: int
 
 
 @dataclass(frozen=True)
@@ -298,12 +299,35 @@ class WorkspaceManager:
         self, request: IntegrateScope
     ) -> ScopeIntegrated | ScopeIntegrationRejected:
         """串行集成：双侧闸门内先落各自未提交状态，再按两档判定并入父树。"""
+        existing = await self._oplog.get(request.client_op_id)
+        if existing is not None and existing.phase is not OperationPhase.ABANDONED:
+            return await self._replay_integration(request, existing)
         parties = await self._require_integration_parties(request.scope_id)
         async with (
             self._quiesced(parties.record.scope_id),
             self._quiesced(parties.parent.scope_id),
         ):
             return await self._integrate_in_quiesced(request, parties)
+
+    async def _replay_integration(
+        self, request: IntegrateScope, operation: SagaOperation
+    ) -> ScopeIntegrated:
+        """已确认的合入返回原回执，未确认操作必须先恢复。"""
+        if (
+            operation.op_kind != "integrate_scope"
+            or operation.metadata.get("scope_id") != request.scope_id
+        ):
+            raise WorkspaceManagerError(f"操作号已绑定不同请求：{request.client_op_id}")
+        await self._tree.require_scope_epoch(request.scope_id, operation.scope_epoch)
+        result = operation.result
+        if operation.phase is not OperationPhase.COMMITTED or not isinstance(result, dict):
+            raise WorkspaceManagerError(f"合入操作需先核实：{request.client_op_id}")
+        return ScopeIntegrated(
+            scope_id=request.scope_id,
+            parent_scope_id=str(operation.metadata["parent_scope_id"]),
+            new_parent_head=str(result["new_parent_head"]),
+            integrated_paths=tuple(result["integrated_paths"]),
+        )
 
     async def retract_integration_line(
         self,
@@ -463,6 +487,26 @@ class WorkspaceManager:
         """崩溃恢复后补登记作用域的声明写路径（出生声明的记录重建）。"""
         if claims:
             self._claims.register(scope_id, claims)
+
+    async def recover_integration(
+        self, operation: SagaOperation, actual_head: str
+    ) -> dict[str, object]:
+        """已证明父引用属本操作，核实目录再补记结果，不重复创建提交。"""
+        parent = await self._require_scope(str(operation.metadata["parent_scope_id"]))
+        specs = self._manifest.git_diff_restriction_specs()
+        await self._coordinator.finish_checkout(
+            self._target_for(parent),
+            operation.expected_old_head,
+            actual_head,
+            specs,
+        )
+        paths = await self._coordinator.changed_paths(
+            str(operation.metadata["integration_base_commit"]),
+            str(operation.metadata["writer_head"]),
+            specs,
+        )
+        await self.complete_integration_ledger(operation)
+        return {"new_parent_head": actual_head, "integrated_paths": paths}
 
     async def complete_integration_ledger(self, operation: SagaOperation) -> None:
         """集成的崩溃补账：集成已生效的作用域行转已集成。
@@ -693,6 +737,7 @@ class WorkspaceManager:
             base_commit=record.integration_base_commit,
             writer_target=WorkspaceTarget(path=writer_path, separated_env=False),
             parent_target=self._target_for(parent),
+            root_epoch=self._tree.current_root_epoch,
         )
 
     async def _integrate_in_quiesced(
@@ -700,6 +745,14 @@ class WorkspaceManager:
     ) -> ScopeIntegrated | ScopeIntegrationRejected:
         """双侧闸门内的集成段：落双侧未提交状态与意图，按协调器结果转冲突回执或落账收尾。"""
         record, parent = parties.record, parties.parent
+
+        async def verify_generation() -> None:
+            """同一根代次和两侧副本才能应用候选。"""
+            await self._tree.require_root_epoch(parties.root_epoch)
+            await self._tree.require_scope_epoch(record.scope_id, record.scope_epoch)
+            await self._tree.require_scope_epoch(parent.scope_id, parent.scope_epoch)
+
+        await verify_generation()
         change = await self._seal(parties)
         parent_head = await self._coordinator.commit_pending_state(
             parties.parent_target,
@@ -711,10 +764,11 @@ class WorkspaceManager:
             op_kind="integrate_scope",
             expected_old_head=parent_head,
             scope_epoch=change.scope_epoch,
-            root_epoch=record.root_epoch,
+            root_epoch=parties.root_epoch,
             metadata={**change.log_fields(), "parent_scope_id": parent.scope_id},
         )
         outcome = await self._coordinator.integrate_writer(
+            before_publish=verify_generation,
             writer_scope_id=change.scope_id,
             parent_scope_id=parent.scope_id,
             base_commit=change.base_commit,
@@ -1155,6 +1209,12 @@ class WorkspaceManager:
     @asynccontextmanager
     async def _quiesced(self, scope_id: str) -> AsyncIterator[None]:
         """作用域闸门内的操作段：静止失败或需延迟时复位后上抛。"""
+        for pending in await self._oplog.pending_operations():
+            if pending.op_kind == "integrate_scope" and scope_id in (
+                pending.metadata.get("scope_id"),
+                pending.metadata.get("parent_scope_id"),
+            ):
+                raise WorkspaceManagerError(f"合入操作需先核实：{pending.client_op_id}")
         gate = self._gates.get(scope_id)
         if gate is None:
             gate = ScopeGate()

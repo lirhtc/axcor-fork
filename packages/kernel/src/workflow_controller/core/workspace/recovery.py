@@ -262,20 +262,16 @@ async def _reconcile_oplog(
             await oplog.abandon(operation.client_op_id)
             report.abandoned_op_ids.append(operation.client_op_id)
         elif decision.action is RecoveryAction.COMPLETE_LEDGER:
-            await _complete_ledger(manager, operation)
-            await oplog.commit(operation.client_op_id)
+            result = None
+            if operation.op_kind == _INTEGRATE_OP_KIND:
+                result = await manager.recover_integration(operation, current_head)
+            await oplog.commit(operation.client_op_id, result=result)
             report.completed_op_ids.append(operation.client_op_id)
         else:
             raise WorkspaceRecoveryError(
                 f"操作 {operation.client_op_id}（{operation.op_kind}）与引用 {ref} 对不上账："
                 f"{decision.detail}"
             )
-
-
-async def _complete_ledger(manager: WorkspaceManager, operation: SagaOperation) -> None:
-    """已生效操作的记录变更：建区只收尾不补行，集成补到行上。"""
-    if operation.op_kind == _INTEGRATE_OP_KIND:
-        await manager.complete_integration_ledger(operation)
 
 
 def _operation_ref(
