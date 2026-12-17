@@ -246,3 +246,94 @@ async def test_cancel_before_activation_reclaims_created_session(tmp_path, monke
     assert host.event_router.get_session_sync(sid) is None
     with pytest.raises(RunNotFoundError):
         await host.run_store.get(run_id)
+
+
+@pytest.mark.parametrize("first", ["delete", "cancel", "pause", "stop", "send", "success"])
+async def test_concurrent_delete_owns_its_drain(tmp_path, monkeypatch, first):
+    """两个入口在排空窗口交错时，只有删除者处理自己的排空结果。"""
+    from workflow_controller.api.session_api import SessionAPI
+    from workflow_controller.core import orchestrator
+
+    host = Orchestrator(
+        AppConfig(project_dir=str(tmp_path), reviewer=ReviewerConfig(enabled=False))
+    )
+    api = SessionAPI(host)
+    artifact = tmp_path / "stage.md"
+    artifact.write_text("keep", encoding="utf-8")
+    entered, proceed, exit_loop = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    loop = BlockingLoop()
+    monkeypatch.setattr(loop, "run", exit_loop.wait)
+    monkeypatch.setattr(host, "_new_loop", lambda _: loop)
+    monkeypatch.setattr(orchestrator, "SESSION_DRAIN_TIMEOUT_S", 0.02)
+    session = await host.start_session_with_config(
+        SessionConfig(
+            name="worker", cwd=str(tmp_path), stages=[{"name": "stage", "artifact": "stage.md"}]
+        )
+    )
+    sid = session.id
+    runtime = host._loop_tasks[sid]
+    original = host.deactivate_session
+    notify = AsyncMock(wraps=host.bus.emit)
+    reclaim = AsyncMock(wraps=host.reclaim_deleted_session_affiliation)
+    monkeypatch.setattr(host.bus, "emit", notify)
+    monkeypatch.setattr(host, "reclaim_deleted_session_affiliation", reclaim)
+
+    async def drain(*args, **kwargs):
+        """保持第一个操作持有控制锁，直到第二个删除进入。"""
+        entered.set()
+        await proceed.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(host, "deactivate_session", drain)
+    other = SessionAPI(host)
+    authorized = asyncio.Event()
+    check = other._assert_session_writable
+
+    async def checked(key):
+        """第二个入口完成真实权限检查后，同步尝试占有删除权。"""
+        await check(key)
+        authorized.set()
+
+    monkeypatch.setattr(other, "_assert_session_writable", checked)
+    operation = {
+        "pause": host.pause_session,
+        "stop": api.stop,
+        "send": lambda key: api.send_message(key, "blocked"),
+    }.get(first, api.delete)
+    async with asyncio.timeout(5):
+        pending = asyncio.create_task(operation(sid))
+        await entered.wait()
+        competing = asyncio.create_task(other.delete(sid))
+        await authorized.wait()
+        if first == "success":
+            exit_loop.set()
+        if first == "cancel":
+            pending.cancel("cancel deletion")
+        proceed.set()
+        result, conflict = await asyncio.gather(pending, competing, return_exceptions=True)
+        if first == "pause":
+            assert result is False
+        elif first == "stop":
+            assert result is None
+        elif first == "send":
+            assert isinstance(result, RuntimeError) and "prompt was not delivered" in str(result)
+            assert await session.poll_manual_prompt() is None
+        elif first == "success":
+            assert result == {"ok": True, "deleted_session_ids": [sid]}
+        elif first == "cancel":
+            assert isinstance(result, asyncio.CancelledError)
+        else:
+            assert isinstance(result, RuntimeError) and "did not drain" in str(result)
+        assert isinstance(conflict, RuntimeError)
+        if first != "success":
+            assert not runtime.done() and artifact.exists()
+            assert host.pool.get(sid) is session and host.affiliation.resolve(sid) is not None
+            reclaim.assert_not_awaited()
+            exit_loop.set()
+            await runtime
+            await api.delete(sid)
+        assert not artifact.exists() and host.pool.get(sid) is None
+        reclaim.assert_awaited_once_with(sid)
+        assert (
+            sum(call.args[0].event_type == "session_delete" for call in notify.await_args_list) == 1
+        )

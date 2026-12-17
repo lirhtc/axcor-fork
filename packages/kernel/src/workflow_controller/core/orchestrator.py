@@ -877,6 +877,10 @@ class Orchestrator:
     def resolve_cli_session_id(self, cli_session_id: str) -> str | None:
         return self._cli_to_workflow_controller_session.get(cli_session_id)
 
+    def session_deletion(self, session_id: str) -> contextlib.AbstractContextManager[None]:
+        """删除权跨越停止、移出池和最终清理，由同宿主所有入口共享。"""
+        return self._runtime.deletion(session_id)
+
     async def stop_session(
         self,
         session_id: str,
@@ -891,6 +895,7 @@ class Orchestrator:
         """
         session = self.pool.get(session_id)
         if session is None:
+            self._runtime.check_stop(session_id, True)
             return
 
         async def stop() -> None:
@@ -899,9 +904,10 @@ class Orchestrator:
             if persist_stopped_state:
                 await self.pool.persist(session)
 
-        await self._runtime.halt(
+        drained = await self._runtime.halt(
             session, stop, lambda: self.deactivate_session(session, pause=False)
         )
+        self._runtime.check_stop(session_id, drained)
 
     def get_session_facts(self, session_id: str) -> SessionFacts | None:
         """成员运行事实只读原语：run 平面（world 成员表/终态谓词）经此读
@@ -1632,7 +1638,7 @@ class Orchestrator:
         """Roll back metadata and partial runtime resources after activation fails."""
         if self.pool.get(session.id) is not session or self._runtime.running(session.id):
             return
-        session.deleting = True
+        session.discarded = True
         with contextlib.suppress(Exception, asyncio.CancelledError):
             await self._release_session_resources(session.id)
         self._overlays.clear_subagent_hint(session.id)

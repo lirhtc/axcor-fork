@@ -20,7 +20,7 @@ import asyncio
 from unittest.mock import AsyncMock
 
 from workflow_controller.kernel.core.session.manager import SessionManager
-from workflow_controller.kernel.core.session.runtime import SessionRuntime
+from workflow_controller.kernel.core.session.runtime import SessionRuntime, delete_session
 from workflow_controller.kernel.core.session.state import SessionControl, SessionState
 from workflow_controller.kernel.core.session.turn import Turn, Wake
 
@@ -46,7 +46,7 @@ class Script:
             self.exits.append(iteration)
 
 
-async def exercise(script, session, runtime, start, send, pause, resume, stop):
+async def exercise(script, session, runtime, start, send, pause, resume, stop, delete, lookup):
     """两种装配下，输入沿用旧任务，暂停后恢复创建新任务。"""
     async with asyncio.timeout(5):
         sid = session.id
@@ -72,6 +72,10 @@ async def exercise(script, session, runtime, start, send, pause, resume, stop):
         assert last.done() and not session.is_query_active
         assert script.exits == [1, 2, 3] and script.started.empty()
         assert not runtime.tasks and not runtime.loops
+        assert lookup(sid) is session
+        await delete()
+        assert session.discarded and lookup(sid) is None
+        assert not runtime.running(sid) and script.started.empty()
 
 
 async def test_kernel_session():
@@ -145,6 +149,26 @@ async def test_kernel_session():
         """等待本轮资源关闭。"""
         return await registry.halt(session, change, lambda: registry.drain(session.id, 2))
 
+    pool = {session.id: session}
+
+    async def stop():
+        """只有删除者把超时当作清理失败。"""
+        drained = await halt(lambda: session.finish("user_stop", "stopped", None))
+        registry.check_stop(session.id, drained)
+
+    async def delete():
+        """内存适配器移除池行，清理其他步骤由替身记录。"""
+        await delete_session(
+            session,
+            ownership=registry.deletion(session.id),
+            stop=stop,
+            clean=lambda: None,
+            remove=lambda: pool.pop(session.id),
+            reclaim=AsyncMock(),
+            notify=AsyncMock(),
+            erase=lambda: None,
+        )
+
     await exercise(
         script,
         session,
@@ -153,7 +177,9 @@ async def test_kernel_session():
         lambda text: write.send(session.id, text),
         lambda: halt(lambda: session.suspend(None)),
         lambda: activate(session.resume),
-        lambda: halt(lambda: session.finish("user_stop", "stopped", None)),
+        stop,
+        delete,
+        pool.get,
     )
 
 
@@ -208,7 +234,12 @@ async def test_host_session(tmp_path, monkeypatch):
             lambda: host.pause_session(sid),
             lambda: host.resume_session(sid),
             lambda: host.stop_session(sid),
+            lambda: api.delete(sid),
+            host.pool.get,
         )
+        assert host.affiliation.resolve(sid) is None
+        assert host.event_router.get_session_sync(sid) is None
+        assert await host.event_router.get_events(sid) == []
         assert script.stop.await_count == script.kill.await_count == 2
     finally:
         await host.shutdown()

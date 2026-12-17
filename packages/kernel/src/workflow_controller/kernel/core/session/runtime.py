@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine, Iterable
+    from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator
+    from contextlib import AbstractContextManager
 
     from workflow_controller.kernel.core.session.state import SessionControl
 
@@ -109,10 +111,30 @@ class SessionRuntime[L: Loop]:
 
     def __init__(self, spawn: Spawn) -> None:
         """复用宿主的任务跟踪和异常报告。"""
+        self._deletions: dict[str, asyncio.Task[object]] = {}
         self._spawn = spawn
         self._closing = False
         self.loops: dict[str, L] = {}
         self.tasks: dict[str, asyncio.Task[None]] = {}
+
+    @contextmanager
+    def deletion(self, sid: str) -> Iterator[None]:
+        """同一宿主按 ID 独占删除，直到池行移除后的通知与事件清理完成。"""
+        owner = asyncio.current_task()
+        if owner is None or sid in self._deletions:
+            raise RuntimeError(f"session {sid} is already being deleted")
+        self._deletions[sid] = owner
+        try:
+            yield
+        finally:
+            del self._deletions[sid]
+
+    def check_stop(self, sid: str, drained: bool) -> None:
+        """仅删除者把停止超时或仍持有任务视为拒删条件。"""
+        if self._deletions.get(sid) is asyncio.current_task() and (
+            not drained or self.running(sid)
+        ):
+            raise RuntimeError(f"session {sid} did not drain; deletion aborted")
 
     def open(self) -> None:
         """宿主再次启动后允许新激活。"""
@@ -149,18 +171,23 @@ class SessionRuntime[L: Loop]:
     ) -> bool:
         """锁外准备；锁内接管、登记、挂靠和回执。停止使旧准备失效。"""
         sid = session.id
-        if self._closing or session.deleting:
+        if self._closing or sid in self._deletions or session.discarded:
             return False
         generation = session.generation
         staged = await prepare()
         async with session.control_lock:
-            if session.generation != generation or self.running(sid) or session.deleting:
+            if session.generation != generation or self.running(sid) or session.discarded:
                 return False
             task = None
             restore = None
             try:
                 async with lock:
-                    if self._closing or session.deleting or self.running(sid):
+                    if (
+                        self._closing
+                        or sid in self._deletions
+                        or session.discarded
+                        or self.running(sid)
+                    ):
                         return False
                     if session.loop_status == "no":
                         restore = session.checkpoint()
@@ -250,19 +277,20 @@ class SessionRuntime[L: Loop]:
     ) -> bool:
         """状态变化和排空共用会话锁，不能把新一轮误作残留。"""
         async with session.control_lock:
+            if session.discarded:
+                return True
             session.generation += 1
             try:
                 await change()
             finally:
                 drained = await drain()
-            if session.deleting and (not drained or self.running(session.id)):
-                raise RuntimeError(f"session {session.id} did not drain; deletion aborted")
             return drained
 
 
 async def delete_session[T](
     session: SessionControl | None,
     *,
+    ownership: AbstractContextManager[None],
     stop: Action,
     clean: Callable[[], T],
     remove: Callable[[], object],
@@ -271,16 +299,12 @@ async def delete_session[T](
     erase: Callable[[], None],
 ) -> None:
     """停止后清理产物和池行；删除通知会落库，须在最后清事件之前发送。"""
-    if session is not None:
-        session.deleting = True
-    try:
+    with ownership:
         await stop()
         metadata = clean()
         remove()
-    except BaseException:
         if session is not None:
-            session.deleting = False
-        raise
-    await reclaim()
-    await notify(metadata)
-    erase()
+            session.discarded = True
+        await reclaim()
+        await notify(metadata)
+        erase()

@@ -945,7 +945,11 @@ class SessionAPI:
             raise ValueError(
                 f"clean_reconstruct must be 'workflow_controller', 'all', or None; got {clean_reconstruct!r}"
             )
+        target = self._orch.pool.get(session_id)
         await self._assert_session_writable(session_id)
+        # 权限查询让出执行权期间，另一个删除可能已完成。不能把旧请求当作孤儿重删。
+        if self._orch.pool.get(session_id) is not target:
+            raise RuntimeError(f"session {session_id} changed during deletion")
         deleted: list[str] = []
         await self._delete_one(
             session_id,
@@ -1553,6 +1557,8 @@ class SessionAPI:
 
         def clean() -> dict[str, Any] | None:
             """清声明产物并在池行删除前取出生信息。"""
+            if self._orch.pool.get(session_id) is not session:
+                raise RuntimeError(f"session {session_id} changed during deletion")
             if session is not None:
                 cwd = getattr(session.config, "cwd", None)
                 stages = list(getattr(session.config, "stages", None) or [])
@@ -1584,6 +1590,7 @@ class SessionAPI:
 
         await delete_session(
             session,
+            ownership=self._orch.session_deletion(session_id),
             stop=lambda: self._orch.stop_session(session_id),
             clean=clean,
             remove=lambda: self._orch.pool.remove(session_id),

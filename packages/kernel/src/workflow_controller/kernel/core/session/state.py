@@ -71,7 +71,7 @@ class SessionControl:
         self.id = session_id
         self.control_lock = asyncio.Lock()
         self.generation = 0
-        self.deleting = False
+        self.discarded = False
         self._state: SessionState = SessionState.IDLE
         # 状态迁移钩子：任意 SessionState 变化时同步回调（发射方负责进总线）
         self._state_change_hook: Callable[[str, SessionState, SessionState], None] | None = None
