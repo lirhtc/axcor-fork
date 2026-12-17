@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from workflow_controller.config.settings import LoopConfig, SessionConfig
+from workflow_controller.kernel.core.timers import RunTimers
 from workflow_controller.plugin import run_driver
 from workflow_controller.plugin.run_driver import (
     ArtifactRead,
@@ -124,9 +125,9 @@ class RunHost:
         self._spawn_tasks: dict[
             str, set[asyncio.Task[None]]
         ] = {}  # run_id → 在途受监督 spawn 任务集
-        self._timers: dict[
-            str, dict[str, asyncio.TimerHandle]
-        ] = {}  # run_id → 在途定时器（runtime-only）
+        self._timers = RunTimers(
+            lambda rid, tid: self._notifier(rid, run_driver.TimerFired(timer_id=tid))
+        )
         self._proc_seq = itertools.count(1)  # proc_id 计数器（派发时分配即返）
         self._kill_marks: set[str] = set()  # 本面组杀的 proc_id——退出通知据此带 plane_killed 标记
         self._proc_exit_sent: set[str] = (
@@ -359,26 +360,16 @@ class RunHost:
             self._processes.pop(run_id, None)
 
     def arm_timer(self, run_id: str, timer_id: str, delay_s: float) -> None:
-        """挂一次性定时器（runtime-only 不持久；同 id 重挂覆盖旧句柄）。"""
-        self.cancel_timer(run_id, timer_id)
-        loop = asyncio.get_running_loop()
-        self._timers.setdefault(run_id, {})[timer_id] = loop.call_later(
-            max(0.0, delay_s),
-            self._fire_timer,
-            run_id,
-            timer_id,
-        )
+        """挂一次性定时器，同 id 重挂覆盖旧句柄。"""
+        self._timers.arm_timer(run_id, timer_id, delay_s)
 
     def cancel_timer(self, run_id: str, timer_id: str) -> None:
-        """取消定时器（不存在或已触发 = 幂等 no-op）。"""
-        handle = self._timers.get(run_id, {}).pop(timer_id, None)
-        if handle is not None:
-            handle.cancel()
+        """幂等取消定时器。"""
+        self._timers.cancel_timer(run_id, timer_id)
 
     def cancel_run_timers(self, run_id: str) -> None:
-        """清 run 名下全部在途定时器（终态收尾用）。"""
-        for handle in self._timers.pop(run_id, {}).values():
-            handle.cancel()
+        """清 run 名下全部在途定时器。"""
+        self._timers.cancel_run_timers(run_id)
 
     async def read_artifact(
         self,
@@ -912,9 +903,3 @@ class RunHost:
     def _run_event_store(self) -> Any:
         """run 键事件的落库门面（单库直写）。"""
         return self._orch.event_router.default_store
-
-    def _fire_timer(self, run_id: str, timer_id: str) -> None:
-        """到期回调：出表后经通知 FIFO 回投（事件循环内同步安全）。"""
-        self._timers.get(run_id, {}).pop(timer_id, None)
-        # 经模块限定引用，避免与 graph engine 的同名动作导入形成整段重复
-        self._notifier(run_id, run_driver.TimerFired(timer_id=timer_id))

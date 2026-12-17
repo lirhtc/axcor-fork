@@ -562,6 +562,32 @@ class TestKillContract:
 
 
 class TestTimers:
+    async def test_reset_cancel_and_rearm_from_callback(self, tmp_path):
+        """同键重设只触发新句柄，回调可立即重挂，其他 Run 不受影响。"""
+        fired = []
+        done = asyncio.Event()
+
+        def notify(rid, note):
+            """第一次触发时用相同的标识再次调度。"""
+            fired.append((rid, note, note.timer_id in timers[rid]))
+            if len(fired) == 1:
+                host.arm_timer(rid, note.timer_id, 0)
+            else:
+                done.set()
+
+        host = RunHost(FakeSO(tmp_path), None, None, notify, lambda rid: tmp_path, FakeBus())
+        timers = getattr(host, "_timers").pending
+        host.arm_timer("a", "t", 0)
+        old = timers["a"]["t"]
+        host.arm_timer("a", "t", -1)
+        assert old.cancelled()
+        host.arm_timer("b", "t", 0)
+        host.cancel_timer("b", "t")
+        host.cancel_timer("b", "t")
+        await asyncio.wait_for(done.wait(), 2)
+        assert fired == [("a", TimerFired(timer_id="t"), False)] * 2
+        assert "t" not in timers["a"]
+
     async def test_arm_fire_and_cancel(self, tmp_path):
         class TimerDriver(ProcDriver):
             def decide(self, world, notifications):
@@ -584,7 +610,7 @@ class TestTimers:
         assert status == "completed"
         assert h.driver.timers == [TimerFired(timer_id="t1")]
         assert (
-            getattr(getattr(h.coord, "_host"), "_timers") == {}
+            getattr(getattr(h.coord, "_host"), "_timers").pending == {}
         )  # t2 已取消，终态清理后无残留句柄
 
 

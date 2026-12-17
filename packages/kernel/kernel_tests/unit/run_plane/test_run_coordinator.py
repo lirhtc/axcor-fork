@@ -698,7 +698,7 @@ class TestOpChannel:
         result = await h.coord.request_driver_op(run_id, "reconcile", timeout_s=5.0)
 
         assert result == {"ok": True}
-        assert "t1" not in getattr(getattr(h.coord, "_host"), "_timers").get(
+        assert "t1" not in getattr(getattr(h.coord, "_host"), "_timers").pending.get(
             run_id, {}
         )  # CancelTimer 已派发
         assert emitted == ["projection_updated"]  # 事件照派发
