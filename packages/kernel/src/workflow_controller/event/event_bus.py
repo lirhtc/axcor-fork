@@ -22,6 +22,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from workflow_controller.kernel.core.events import EventDelivery
 from workflow_controller.session.events import Event
 
 if TYPE_CHECKING:
@@ -70,13 +71,18 @@ class EventBus:
         store_router: EventStoreRouter,
         type_registry: EventTypeRegistry,
     ) -> None:
-        self._store = store_router
         self._registry = type_registry
         self._observers: dict[str, list[Observer]] = defaultdict(list)
         self._awaited_observers: dict[str, list[Observer]] = defaultdict(list)
         self._interceptors: dict[str, list[tuple[int, Interceptor]]] = defaultdict(list)
         self._observer_queue: asyncio.Queue[Event] = asyncio.Queue()
         self._processor: asyncio.Task[None] | None = None
+        self._delivery = EventDelivery[Event, InterceptResult](
+            appender=store_router,
+            decide=self._run_interceptors,
+            observe_awaited=self._run_awaited_observers,
+            enqueue=self._observer_queue.put,
+        )
 
     @property
     def type_registry(self) -> EventTypeRegistry:
@@ -156,23 +162,11 @@ class EventBus:
         self._awaited_observers[key] = [h for h in handlers if h != handler]
 
     async def emit(self, event: Event) -> InterceptResult | None:
-        # 单库双表分派：run 键（有 run_id 无 session 身份）→ run_events；
-        # session 键 → events（打戳在存储门面的写路径）
-        if event.run_id is not None and not event.session_id:
-            await self._store.store_run_event(event)
-        else:
-            await self._store.store(event)
-        return await self._dispatch(event)
+        return await self._delivery.emit(event)
 
     async def emit_ephemeral(self, event: Event) -> None:
         """只分发、不落库——事件数据行已由调用方清除或本就不该存在时使用。"""
-        await self._dispatch(event)
-
-    async def _dispatch(self, event: Event) -> InterceptResult | None:
-        result = await self._run_interceptors(event)
-        await self._run_awaited_observers(event)
-        await self._observer_queue.put(event)
-        return result
+        await self._delivery.dispatch(event)
 
     async def _run_interceptors(self, event: Event) -> InterceptResult | None:
         chain = self._interceptors.get(self._type_key(event.event_type))

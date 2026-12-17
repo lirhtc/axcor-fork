@@ -312,3 +312,47 @@ async def test_interceptors_keep_ties_and_cancellation_prevents_queueing() -> No
         queued.assert_awaited_once_with(second)
     finally:
         await bus.stop()
+
+
+@pytest.mark.parametrize("sqlite", [False, True])
+@pytest.mark.parametrize("run_only", [False, True])
+async def test_delivery_appends_before_decision_and_only_queues_once(tmp_path, sqlite, run_only):
+    """内核使用真实存储或内存替身时，三个操作都收到原事件。"""
+    from workflow_controller.kernel.core.events import EventDelivery
+    from workflow_controller.store.event_router import EventStoreRouter
+
+    appender = EventStoreRouter(tmp_path) if sqlite else AsyncMock()
+    event = Event.create("" if run_only else "s", 1, "record")
+    event.run_id = "r"
+    verdict = InterceptResult("block")
+    calls = []
+
+    snapshots = []
+
+    async def decide(received):
+        """检查决策前的两类写入次数。"""
+        if sqlite:
+            counts = (
+                len(appender.get_events_since_cursor("0")[1]),
+                len(appender.get_run_events_since_cursor("0")[1]),
+            )
+        else:
+            counts = (appender.store.await_count, appender.store_run_event.await_count)
+        snapshots.append(counts)
+        calls.append(("decide", received))
+        return verdict
+
+    async def observe(received):
+        """模拟必须完成的观察者。"""
+        calls.append(("observe", received))
+
+    async def enqueue(received):
+        """只记录入队。"""
+        calls.append(("enqueue", received))
+
+    delivery = EventDelivery(appender, decide, observe, enqueue)
+    assert await delivery.emit(event) is verdict
+    await delivery.dispatch(event)
+    assert [name for name, _ in calls] == ["decide", "observe", "enqueue"] * 2
+    assert all(received is event for _, received in calls)
+    assert snapshots == [(int(not run_only), int(run_only))] * 2
