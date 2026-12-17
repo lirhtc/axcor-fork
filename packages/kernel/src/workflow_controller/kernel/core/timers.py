@@ -28,13 +28,13 @@ class RunTimers:
 
     def __init__(self, notify: Callable[[str, str], None]) -> None:
         self._notify = notify
-        self.pending: dict[str, dict[str, asyncio.TimerHandle]] = {}
+        self._pending: dict[str, dict[str, asyncio.TimerHandle]] = {}
 
     def arm_timer(self, run_id: str, timer_id: str, delay_s: float) -> None:
         """挂一次性定时器（runtime-only 不持久；同 id 重挂覆盖旧句柄）。"""
         self.cancel_timer(run_id, timer_id)
         loop = asyncio.get_running_loop()
-        self.pending.setdefault(run_id, {})[timer_id] = loop.call_later(
+        self._pending.setdefault(run_id, {})[timer_id] = loop.call_later(
             max(0.0, delay_s),
             self._fire,
             run_id,
@@ -43,16 +43,16 @@ class RunTimers:
 
     def cancel_timer(self, run_id: str, timer_id: str) -> None:
         """取消定时器（不存在或已触发 = 幂等 no-op）。"""
-        handle = self.pending.get(run_id, {}).pop(timer_id, None)
+        handle = self._pending.get(run_id, {}).pop(timer_id, None)
         if handle is not None:
             handle.cancel()
 
     def cancel_run_timers(self, run_id: str) -> None:
         """取消该 Run 所有未触发的定时器（终态收尾用）。"""
-        for handle in self.pending.pop(run_id, {}).values():
+        for handle in self._pending.pop(run_id, {}).values():
             handle.cancel()
 
     def _fire(self, run_id: str, timer_id: str) -> None:
         """先出表再通知，允许回调重设同键计时器。"""
-        self.pending.get(run_id, {}).pop(timer_id, None)
+        self._pending.get(run_id, {}).pop(timer_id, None)
         self._notify(run_id, timer_id)

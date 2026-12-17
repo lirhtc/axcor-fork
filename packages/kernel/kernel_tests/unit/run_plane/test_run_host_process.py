@@ -614,7 +614,7 @@ class TestTimers:
                 done.set()
 
         host = RunHost(FakeSO(tmp_path), None, None, notify, lambda rid: tmp_path, FakeBus())
-        timers = getattr(host, "_timers").pending
+        timers = getattr(getattr(host, "_timers"), "_pending")
         host.arm_timer("a", "t", 0)
         old = timers["a"]["t"]
         host.arm_timer("a", "t", -1)
@@ -647,9 +647,8 @@ class TestTimers:
         status = await h.await_terminal(run_id)
         assert status == "completed"
         assert h.driver.timers == [TimerFired(timer_id="t1")]
-        assert (
-            getattr(getattr(h.coord, "_host"), "_timers").pending == {}
-        )  # t2 已取消，终态清理后无残留句柄
+        timers = getattr(getattr(h.coord, "_host"), "_timers")
+        assert getattr(timers, "_pending") == {}  # t2 已取消，终态清理后无残留句柄
 
 
 # ── 产物探测 ──────────────────────────────────────────────────────

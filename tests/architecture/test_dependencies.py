@@ -228,6 +228,21 @@ def test_scanner_honors_python_source_encoding_declarations(tmp_path: Path) -> N
             "builtin-plugin-bypasses-service-ports",
         ),
         (
+            "workflow_controller/plugin/context.py",
+            "from workflow_controller.kernel.bootstrap import create_session_manager\n",
+            "plugin-sdk-imports-host-or-plugin-code",
+        ),
+        (
+            "workflow_controller/plugins/graph/plugin.py",
+            "from workflow_controller import kernel\n",
+            "builtin-plugin-bypasses-service-ports",
+        ),
+        (
+            "workflow_controller/kernel/bootstrap.py",
+            "from workflow_controller.api import CoreAPI\n",
+            "runtime-layer-imports-control-plane-or-plugin",
+        ),
+        (
             "workflow_controller/driver/__init__.py",
             "from workflow_controller.api import CoreAPI\n",
             "runtime-layer-imports-control-plane-or-plugin",
@@ -290,6 +305,12 @@ def test_each_dependency_rule_has_a_synthetic_red_case(
         (
             "workflow_controller/plugins/graph/events.py",
             "from workflow_controller.session.events import Event\n",
+        ),
+        (
+            "workflow_controller/kernel/bootstrap.py",
+            "from workflow_controller.core.orchestrator_helpers import _build_manual_prompt_event\n"
+            "from workflow_controller.event.event_bus import EventBus\n"
+            "from workflow_controller.session.manager import SessionPool\n",
         ),
         (
             "workflow_controller/driver/sample.py",
