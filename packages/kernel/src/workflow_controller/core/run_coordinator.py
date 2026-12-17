@@ -42,6 +42,8 @@ from workflow_controller.core.checkpoints import (
     CheckpointTrigger,
     checkpoint_to_dict,
 )
+from workflow_controller.core.program_packager import ProgramPackager
+from workflow_controller.core.program_store import FileProgramStore, ProgramStore
 from workflow_controller.core.run_coordinator_helpers import (
     LoopState as LoopState,
 )
@@ -608,6 +610,7 @@ class RunCoordinator:
             self.run_data_root,
             bus,
         )
+        self._programs: ProgramStore = FileProgramStore(self.run_data_root, ProgramPackager())
         self._group_control = _GroupControlEngine(self)
         self._admission = _AdmissionGate(self)
         self._terminal = _TerminalSequencer(self, self._host)
@@ -1127,13 +1130,7 @@ class RunCoordinator:
         )
 
     def _freeze_program(self, run_id: str, program: Path) -> Path:
-        """程序冻结进 run 根 program/：run 的执行不随外部文件漂移。
-
-        拷贝范围是程序目录全树（多文件程序：SKILL.md、prompt_file 伴生文件）
-        加组件面（manifest 程序走 vendor 记录、其余走 layr.yaml 扫描面，见
-        _rc_helpers._freeze_vendor_face / _freeze_scan_face）；入口文件名记 .workflow-controller-entry。
-        """
-        return _rc_helpers.freeze_program(self.run_data_root(run_id), program)
+        return self._programs.save(run_id, program)
 
     def _freeze_reload_program(self, run_id: str, program: Path) -> tuple[Path, str]:
         """重载定义冻结到 program/ 下唯一新目录：旧入口与伴生树零改写。
@@ -1141,11 +1138,11 @@ class RunCoordinator:
         返回（入口路径, 清单相对值）；换装 op 发出前新内容已落盘，驱动
         快照指向的入口不随后续崩溃漂移回旧定义。
         """
-        return _rc_helpers.freeze_reload_program(self.run_data_root(run_id), program)
+        return self._programs.stage(run_id, program)
 
     def _promote_reload_entry(self, run_id: str, marker_value: str) -> None:
         """换装成功后的冻结面收尾：入口清单指向新入口并清走陈旧重载面。"""
-        _rc_helpers.promote_reload_entry(self.run_data_root(run_id), marker_value)
+        self._programs.promote(run_id, marker_value)
 
     # ── 恢复与关停 ──────────────────────────────────────────────
 
@@ -1164,7 +1161,7 @@ class RunCoordinator:
         """run 根冻结程序入口（.workflow-controller-entry 记录的入口文件名——目录内排序
         取首文件会错选 README.md / SKILL.md 这类伴生文件）。
         """
-        return _rc_helpers.resolve_frozen_program(self.run_data_root(run_id), run_id)
+        return self._programs.load(run_id)
 
     async def _guarded_factory_call(self, fmt: str, fn: Any, *args: Any) -> Any:
         """工厂调用相同有界线程池 + 超时守护（与驱动调用一致）。"""
