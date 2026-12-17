@@ -14,17 +14,18 @@
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
 import logging
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from workflow_controller.kernel import bootstrap
 from workflow_controller.session.events import Event
 
 if TYPE_CHECKING:
+    import asyncio
+
     from workflow_controller.event.type_registry import EventTypeDef, EventTypeRegistry
     from workflow_controller.store.event_router import EventStoreRouter
 
@@ -75,8 +76,14 @@ class EventBus:
         self._observers: dict[str, list[Observer]] = defaultdict(list)
         self._awaited_observers: dict[str, list[Observer]] = defaultdict(list)
         self._interceptors: dict[str, list[tuple[int, Interceptor]]] = defaultdict(list)
-        self._observer_queue: asyncio.Queue[Event] = asyncio.Queue()
-        self._processor: asyncio.Task[None] | None = None
+        self._dispatcher = bootstrap.create_event_dispatcher(
+            self._observers, self._awaited_observers, self._type_key
+        )
+
+    @property
+    def _processor(self) -> asyncio.Task[None] | None:
+        """Expose the current worker without owning a second task reference."""
+        return self._dispatcher.processor
 
     @property
     def type_registry(self) -> EventTypeRegistry:
@@ -89,14 +96,10 @@ class EventBus:
         return getattr(event_type, "value", str(event_type))
 
     def start(self) -> None:
-        self._processor = asyncio.create_task(self._process_observers())
+        self._dispatcher.start()
 
     async def stop(self) -> None:
-        processor, self._processor = self._processor, None
-        if processor is not None:
-            processor.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await processor
+        await self._dispatcher.stop()
 
     def register_type(self, td: EventTypeDef) -> None:
         self._registry.register(td)
@@ -170,8 +173,7 @@ class EventBus:
 
     async def _dispatch(self, event: Event) -> InterceptResult | None:
         result = await self._run_interceptors(event)
-        await self._run_awaited_observers(event)
-        await self._observer_queue.put(event)
+        await self._dispatcher.dispatch(event)
         return result
 
     async def _run_interceptors(self, event: Event) -> InterceptResult | None:
@@ -187,30 +189,3 @@ class EventBus:
             if r is not None and r.action != "pass":
                 return r
         return None
-
-    async def _run_awaited_observers(self, event: Event) -> None:
-        key = self._type_key(event.event_type)
-        handlers = (
-            *self._awaited_observers.get(key, ()),
-            *self._awaited_observers.get("*", ()),
-        )
-        for handler in handlers:
-            try:
-                await handler(event)
-            except Exception:
-                logger.exception("awaited observer raised for %s", event.event_type)
-
-    async def _process_observers(self) -> None:
-        while True:
-            event = await self._observer_queue.get()
-            key = self._type_key(event.event_type)
-            for handler in self._observers.get(key, []):
-                try:
-                    await handler(event)
-                except Exception:
-                    logger.exception("observer raised for %s", event.event_type)
-            for handler in self._observers.get("*", []):
-                try:
-                    await handler(event)
-                except Exception:
-                    logger.exception("wildcard observer raised")

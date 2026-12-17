@@ -38,3 +38,12 @@ uv run pytest -q packages/kernel/kernel_tests/unit/run_plane/test_kernel_boundar
 | `store/event_store.py` | 原有读连接、DDL、会话记录、评测和交接关系继续使用原表。非事件写入也使用同一事务入口 |
 
 运行时写入与控制器直接写入的调用方式不变。重新打开已有库后，用会话和 Run 的原游标分别补读。任一批次的后续记录失败时，独立读连接不能读到该批的前半部分，下一次提交也不能带出失败批次。
+
+## 事件投递
+
+`EventBus(store_router, type_registry)` 保持原有注册、卸载、类型转换和控制拦截。`kernel/core/event/bus.py` 约定投递、启动、停止和读取订阅的方式。`kernel/bootstrap.py` 默认选择 `kernel/adapters/local_bus/bus.py` 里的 `InProcessEventBus`。每个总线实例只装配一次，适配器读取原订阅表，不复制一份可能过期的订阅。
+
+1. `emit` 先等待写入并保留同一个事件对象。持久化失败时不进入控制拦截或投递。`emit_ephemeral` 跳过写入。
+2. 兼容入口按优先级等待拦截器，保留第一个非 pass 的结果。执行权限仍由原控制回调决定。投递适配器只通知观察者。
+3. 适配器按类型、通配的顺序等待本次订阅快照，随后把事件放入普通队列。取消会中断投递，不会删除已提交的记录。
+4. 普通观察者在消费时查找，允许启动前排队。`start` 同步启动后台任务。`stop` 取消并等待原任务退出，未启动时可直接停止。普通回调不阻塞 `emit` 的返回。

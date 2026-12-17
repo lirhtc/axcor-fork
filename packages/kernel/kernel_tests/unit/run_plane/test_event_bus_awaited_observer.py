@@ -94,7 +94,7 @@ async def test_awaited_wildcard_observer_runs_after_typed_observers() -> None:
     assert calls == ["typed", "wildcard"]
 
 
-async def test_awaited_observer_exception_does_not_stop_broadcast() -> None:
+async def test_awaited_observer_exception_does_not_stop_broadcast(caplog) -> None:
     bus = _bus()
     calls: list[str] = []
 
@@ -111,6 +111,7 @@ async def test_awaited_observer_exception_does_not_stop_broadcast() -> None:
     await bus.emit(_event())
 
     assert calls == ["broken", "healthy"]
+    assert "awaited observer raised for test_awaited_observer" in caplog.messages
 
 
 async def test_awaited_observer_runs_after_interceptor_decision() -> None:

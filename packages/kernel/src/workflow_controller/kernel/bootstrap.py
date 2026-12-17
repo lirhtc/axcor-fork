@@ -16,15 +16,29 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from workflow_controller.kernel.adapters.local_bus.bus import InProcessEventBus
 from workflow_controller.kernel.adapters.sqlite.event_writer import SQLiteEventWriter
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from workflow_controller.kernel.adapters.sqlite.write_connection import SQLiteWriteConnection
+    from workflow_controller.kernel.core.event.bus import EventDispatcher, Subscriptions
     from workflow_controller.kernel.core.store.events import EventWriter
+    from workflow_controller.session.events import Event
 
 
 def create_event_writer(writes: SQLiteWriteConnection) -> EventWriter:
     """Create the event writer for one store without opening a second connection."""
     return SQLiteEventWriter(writes)
+
+
+def create_event_dispatcher(
+    observers: Subscriptions[Event],
+    awaited: Subscriptions[Event],
+    key_for: Callable[[Any], str],
+) -> EventDispatcher[Event]:
+    """Select delivery for this bus without registering additional handlers."""
+    return InProcessEventBus(observers, awaited, key_for)
