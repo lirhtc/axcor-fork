@@ -323,6 +323,29 @@ def _delete_run_if_implicit_and_empty(conn: sqlite3.Connection, run_id: str) -> 
         conn.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
 
 
+_SESSION_COPIES = """
+    CREATE TABLE IF NOT EXISTS session_copies (
+        run_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        scope_id TEXT NOT NULL,
+        scope_epoch INTEGER NOT NULL,
+        PRIMARY KEY(run_id, session_id),
+        FOREIGN KEY(run_id, session_id) REFERENCES run_sessions(run_id, session_id)
+            ON DELETE CASCADE
+    )
+"""
+_BIND_COPIES = """
+    INSERT INTO session_copies (run_id, session_id, scope_id, scope_epoch)
+    SELECT m.run_id, m.session_id, s.scope_id, s.scope_epoch
+    FROM run_sessions m JOIN sessions r ON m.session_id = r.id
+    JOIN scopes s ON s.root_scope_id = m.run_id || '-root'
+    WHERE s.parent_scope_id IS NOT NULL AND json_valid(r.config_json)
+    AND instr(s.workspace_ref, json_extract(r.config_json, '$.cwd') || '|') = 1
+    AND (? IS NULL OR m.session_id = ?)
+    ON CONFLICT(run_id, session_id) DO NOTHING
+"""
+
+
 class RunStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -636,6 +659,8 @@ class RunStore:
             raise RuntimeError("连接未初始化：_init_db 仅应经 _connect 抵达")
         self._ensure_schema(conn)
         conn.execute(IDX_RUN_SESSIONS_NATIVE_DDL)
+        conn.execute(_SESSION_COPIES)
+        conn.execute(_BIND_COPIES, (None, None))
         self._ensure_wal(conn)
         self._schema_ready = True
 
@@ -925,7 +950,23 @@ class RunStore:
                 " native_session_id) VALUES (?, ?, ?, ?, ?)",
                 (run_id, session_id, role, context, native_session_id),
             )
+            conn.execute(_BIND_COPIES, (session_id, session_id))
             return True
+
+    async def copy_retired(self, run_id: str, session_id: str) -> bool:
+        """副本被废弃或重建后，原会话不可再激活。未绑定副本沿用原行为。"""
+        return await asyncio.to_thread(self._copy_retired_locked, run_id, session_id)
+
+    def _copy_retired_locked(self, run_id: str, session_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM session_copies c LEFT JOIN scopes s"
+                " ON s.root_scope_id = c.run_id || '-root' AND s.scope_id = c.scope_id"
+                " WHERE c.run_id = ? AND c.session_id = ?"
+                " AND (s.state IS NULL OR s.state = 'discarded' OR s.scope_epoch != c.scope_epoch)",
+                (run_id, session_id),
+            ).fetchone()
+            return row is not None
 
     def _list_session_ids_locked(self, run_id: str) -> list[str]:
         """同步面：run 名下 session_id 清单（按 attached_at 序）。"""

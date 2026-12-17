@@ -229,7 +229,9 @@ class _GroupControlEngine:
         for row in await coord.list_run_session_rows(run_id):
             if row.paused_by != "run":
                 continue  # 用户手动暂停的照旧跳过、不代劳
-            if coord.session_is_resumable(row.session_id):
+            if coord.session_is_resumable(row.session_id) and not await coord.copy_retired(
+                run_id, row.session_id
+            ):
                 try:
                     await coord.resume_session(row.session_id)
                 except Exception:
@@ -886,6 +888,8 @@ class RunCoordinator:
             stop_marked=run_id in self._stop_marked,
             is_resumable=self._orch.is_resumable,
         )
+        if await self.copy_retired(run_id, session_id):
+            raise MemberResumeDeniedError(f"session {session_id} 的工作区副本已废弃")
         await self._orch.resume_session(session_id)
         await self._run_store.set_session_paused_by(run_id, session_id, None)
         self._notify_session_control_applied(run_id, session_id, "resume")
@@ -1008,6 +1012,9 @@ class RunCoordinator:
     def notify_run(self, run_id: str, notification: RunNotification) -> None:
         """通知入队并唤醒对应 run 任务。"""
         self._notify(run_id, notification)
+
+    async def copy_retired(self, run_id: str, session_id: str) -> bool:
+        return await self._run_store.copy_retired(run_id, session_id)
 
     def session_is_resumable(self, session_id: str) -> bool:
         """成员是否可恢复。"""

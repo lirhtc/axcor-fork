@@ -1368,6 +1368,8 @@ class Orchestrator:
         binding = await self._validate_session_provider_bindings(
             config, original_native_id, fresh=fresh
         )
+        if config.run_id and await self.run_store.copy_retired(config.run_id, session.id):
+            raise ValueError(f"session {session.id} 的工作区副本已废弃")
         driver = self._refresh_runtime_hooks(config.runtime, Path(config.cwd))
         # 状态迁移事件接线：钩子随激活安装，session 终身有效（去激活后仍可发射）
         session.set_state_change_hook(self._schedule_session_state_event)
@@ -1410,6 +1412,9 @@ class Orchestrator:
             raise ValueError(
                 "Session execution context changed during preparation. Retry activation."
             )
+        run_id = session.config.run_id
+        if run_id and await self.run_store.copy_retired(run_id, session.id):
+            raise ValueError(f"session {session.id} 的工作区副本已废弃")
         changed = await _apply_staged_session_config(session, staged, prepare=prepare, fresh=fresh)
         if changed:
             await self.pool.persist(session)
