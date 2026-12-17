@@ -20,6 +20,7 @@ import os
 import time
 import traceback
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
@@ -62,6 +63,15 @@ class SessionStateNew(Enum):
     RUNNING = "running"
 
 
+@dataclass(frozen=True)
+class SessionContext:
+    """A conversation position held by this session, independent of file versions."""
+
+    session_id: str
+    native_session_id: str | None
+    iteration: int
+
+
 class Session:
     def __init__(
         self,
@@ -80,6 +90,7 @@ class Session:
         self._outcome_emitter: Callable[[Session, str], Awaitable[None]] | None = None
         self.config: SessionConfig = config or SessionConfig(name=name, role=role)
         self.native_session_id: str | None = None
+        self._query_busy = False
         self.created_at: datetime = datetime.now(tz=UTC)
         self.last_activity: datetime = datetime.now(tz=UTC)
 
@@ -274,13 +285,26 @@ class Session:
             hooks=self._driver_hooks,
         )
 
+    @property
+    def query_busy(self) -> bool:
+        """Also cover driver startup and teardown, outside of active-time accounting."""
+        return self._query_busy
+
+    def save_context(self) -> SessionContext:
+        """Capture the current conversation for the next driver query."""
+        return SessionContext(self.id, self.native_session_id, self.current_iteration)
+
     async def query(self, prompt: str, iteration: int = 1) -> AsyncIterator[Event]:
+        """Stream one driver query, rejecting overlap before touching the current driver."""
+        if self._query_busy:
+            raise RuntimeError("session query already active")
         if self.pause_requested:
             return
         self.state = SessionState.RUNNING
         self.last_activity = datetime.now(tz=UTC)
         self.current_prompt = prompt
 
+        self._query_busy = True
         try:
             await self._apply_resolved_provider()
             binding = self.resolve_query_binding()
@@ -311,6 +335,7 @@ class Session:
                 yield error_event
         finally:
             self._driver = None
+            self._query_busy = False
 
     async def stop(self, reason: str = "user_stop") -> None:
         self.last_stop_reason = reason
@@ -532,8 +557,8 @@ class Session:
 
         # iteration 2+ 默认续同一 claude session（保留上下文，让 loop 多轮无缝 +
         # handoff 有累积前提）；iteration 1 冷启动；_resume_next（用户点 Resume）强制续。
-        should_resume = self._resume_next or (iteration > 1 and self.native_session_id is not None)
-        resume_id = self.native_session_id if should_resume else None
+        context = self.save_context()
+        resume_id = context.native_session_id if self._resume_next or iteration > 1 else None
         return create_driver(
             getattr(self.config, "runtime", None),
             cli_wrapper=getattr(self.config, "cli_wrapper", ""),

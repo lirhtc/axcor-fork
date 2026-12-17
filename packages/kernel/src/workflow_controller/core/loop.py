@@ -30,6 +30,7 @@ from workflow_controller.session.events import (
     outcome_kind_for_reason,
 )
 from workflow_controller.session.session import SessionState
+from workflow_controller.session.turn import AgentTurnRunner
 from workflow_controller.support.tasks import spawn
 
 logger = logging.getLogger(__name__)
@@ -615,36 +616,17 @@ class SingleLoopEngine:
         # 仍会发出，on_stop 的 pop 幂等）。
         if self._on_query_start is not None:
             self._on_query_start(session.id)
-        session.start_active()  # 运行段起算（超时预算按实际运行计）
-        event_count = 0
-        cancelled = False
-        try:
-            async for event in session.query(prompt, iteration=iteration):
-                event_count += 1
-                # Check auth_switch mid-iteration
-                if self._auth_switch_requested.is_set():
-                    await self._resume_after_auth_switch(session)
-                    return None
-                # Check if we should stop mid-iteration
-                # 失败终态仍需转发 ERROR/ITERATION_END 到事件总线
-                if session.loop_status != "yes" and session.stop_reason not in {
-                    "error",
-                    "gate_failed",
-                }:
-                    break
-                await self.bus.emit(event)
-        except asyncio.CancelledError:
-            cancelled = True
-            raise
-        finally:
-            session.settle_active()  # 结算（正常/异常/中断均计费到此刻）
-            # 仅取消路径置位：首轮被中途取消且零事件，prompt 大概率未持久化
-            # 进 sdk 会话（进程组在 spawn→落库窗口被杀），恢复轮若只发
-            # 「请继续你之前的工作。」会得到一个无任务上下文的空会话——标记
-            # 后由恢复分支重发初始 prompt。正常完成的零事件轮（驱动空产出）
-            # prompt 已进 sdk 会话，置位会让恢复轮重发造成任务指令重复。
-            session.set_resume_reprompt(cancelled and iteration == 1 and event_count == 0)
 
+        async def redirect() -> bool:
+            """Handle an authentication switch before delivering the next event."""
+            if self._auth_switch_requested.is_set():
+                await self._resume_after_auth_switch(session)
+                return True
+            return False
+
+        event_count = await AgentTurnRunner().run(
+            session, iteration, prompt, self.bus.emit, redirect=redirect
+        )
         logger.info(
             "SingleLoopEngine._run_iteration: session.query() returned for %s (events=%d)",
             session.id,
