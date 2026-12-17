@@ -240,3 +240,75 @@ async def test_stop_is_noop_when_never_started() -> None:
     bus = _bus()
     await bus.stop()
     assert getattr(bus, "_processor") is None
+
+
+async def test_reentrant_delivery_keeps_queue_order_and_live_subscriptions() -> None:
+    """内层先入队，普通观察者延后查找，emit 不等待其执行。"""
+    bus = _bus()
+    outer, inner, end = _event(), _event(), _event()
+    calls = []
+    entered, release, done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def inline(event):
+        """嵌套通知不持有全局投递锁。"""
+        if event is outer:
+            await bus.emit_ephemeral(inner)
+
+    async def typed(event):
+        """阻塞消费者，等待外层返回后再释放。"""
+        calls.append(("typed", event))
+        entered.set()
+        await release.wait()
+
+    async def wildcard(event):
+        """通配订阅在同一事件的类型观察者之后读取。"""
+        calls.append(("all", event))
+        if event is end:
+            done.set()
+
+    bus.observe_all_awaited(inline)
+    bus.observe(outer.event_type, typed)
+    bus.start()
+    try:
+        async with asyncio.timeout(3):
+            await bus.emit(outer)
+            await entered.wait()
+            assert calls == [("typed", inner)]
+            bus.observe_all(wildcard)
+            bus.detach_observer(outer.event_type, typed)
+            await bus.emit_ephemeral(end)
+            release.set()
+            await done.wait()
+            assert calls == [("typed", inner), ("all", inner), ("all", outer), ("all", end)]
+    finally:
+        await bus.stop()
+
+
+async def test_interceptors_keep_ties_and_cancellation_prevents_queueing() -> None:
+    """同级按注册顺序，异常与 pass 继续，取消则不通知。"""
+    bus = _bus()
+    first, second = _event(), _event()
+    error = AsyncMock(side_effect=RuntimeError("broken"))
+    passthrough = AsyncMock(return_value=InterceptResult("pass"))
+    verdict = InterceptResult("block")
+    decide = AsyncMock(side_effect=[asyncio.CancelledError(), verdict])
+    skipped = AsyncMock()
+    for handler in (error, passthrough, decide, skipped):
+        bus.intercept(first.event_type, handler)
+    inline, queued = AsyncMock(), AsyncMock()
+    done = asyncio.Event()
+    bus.observe_all_awaited(inline)
+    bus.observe_all(queued)
+    bus.observe_all(AsyncMock(side_effect=lambda _: done.set()))
+    bus.start()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await bus.emit(first)
+        assert await bus.emit(second) is verdict
+        await asyncio.wait_for(done.wait(), 3)
+        assert error.await_count == passthrough.await_count == 2
+        skipped.assert_not_awaited()
+        inline.assert_awaited_once_with(second)
+        queued.assert_awaited_once_with(second)
+    finally:
+        await bus.stop()

@@ -107,3 +107,55 @@ async def test_boot_rolls_back_started_resources_when_recovery_fails(
         )
 
     shutdown.assert_awaited_once()
+
+
+async def test_host_orders_recovery_before_sync_assembly(tmp_path, monkeypatch):
+    """真实宿主先启动再恢复，关停步骤只接管一次。"""
+    from workflow_controller.api import core_api
+
+    monkeypatch.chdir(tmp_path)
+    calls = []
+
+    def trace(owner, name, *, asynchronous=False):
+        """保留真实调用，标记进入顺序。"""
+        original = getattr(owner, name)
+
+        def call(*args, **kwargs):
+            calls.append((owner.__name__, name))
+            return original(*args, **kwargs)
+
+        async def wait(*args, **kwargs):
+            return await call(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, wait if asynchronous else call)
+
+    trace(Orchestrator, "start", asynchronous=True)
+    trace(SessionRunAffiliationService, "recover_at_boot", asynchronous=True)
+    trace(RunCoordinator, "__init__")
+    trace(RunCoordinator, "recover_at_boot", asynchronous=True)
+    trace(Orchestrator, "register_shutdown_step")
+    trace(core_api, "create_core_api")
+    trace(RunCoordinator, "shutdown", asynchronous=True)
+    config = AppConfig(
+        project_dir=str(tmp_path),
+        hook_server=HookServerConfig(enabled=False),
+        reviewer=ReviewerConfig(enabled=False),
+    )
+    orch, api = await boot(config, tmp_path / "config.yaml", settings_dir=tmp_path)
+    try:
+        assert orch.config_api is api.config
+        assert isinstance(
+            core_api.create_core_api(orch, tmp_path / "config.yaml", object()), core_api.CoreAPI
+        )
+    finally:
+        await orch.shutdown()
+    assert calls == [
+        ("Orchestrator", "start"),
+        ("SessionRunAffiliationService", "recover_at_boot"),
+        ("RunCoordinator", "__init__"),
+        ("RunCoordinator", "recover_at_boot"),
+        ("Orchestrator", "register_shutdown_step"),
+        (core_api.__name__, "create_core_api"),
+        (core_api.__name__, "create_core_api"),
+        ("RunCoordinator", "shutdown"),
+    ]
