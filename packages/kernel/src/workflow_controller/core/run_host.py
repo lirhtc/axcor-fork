@@ -25,11 +25,12 @@ import logging
 import os
 import signal
 from collections import deque
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from workflow_controller.config.settings import LoopConfig, SessionConfig
+from workflow_controller.core.command_store import Command, CommandStore
 from workflow_controller.core.process_manager import ProcessManager
 from workflow_controller.core.resource_groups import ActivationReceipt
 from workflow_controller.core.workflow_store import SQLiteWorkflowStore, WorkflowStore
@@ -226,6 +227,30 @@ class RunHost:
         if isinstance(raw, (dict, list)):
             return {"exists": True, "error": f"字段 {field_name} 非标量"}
         return {"exists": True, "value": raw if isinstance(raw, str) else json.dumps(raw)}
+
+    async def session_command(
+        self, run_id: str, key: str, spec: SessionSpec, role: str, context: str | None
+    ) -> Command:
+        """在激活调用前领取命令；重试只查结果，通知由调度者投递。"""
+        self._reject_reserved_overrides(spec)
+        commands = CommandStore(self._run_store.db_path)
+        payload = asdict(spec)
+        if spec.loop is not None:
+            payload["loop"] = spec.loop.model_dump(mode="json")
+        cmd, _ = await asyncio.to_thread(
+            commands.accept_once,
+            run_id,
+            key,
+            dict(spec=payload, role=role, context=context),
+            "session:" + spec.name,
+        )
+        if cmd.state == "accepted" and await asyncio.to_thread(commands.claim, run_id, key):
+            reply = await self._activate_member(run_id, spec, role, context)
+            await asyncio.to_thread(commands.finish, run_id, key, asdict(reply))
+        saved = await asyncio.to_thread(commands.get, run_id, key)
+        if saved is None:
+            raise RuntimeError("command disappeared")
+        return saved
 
     def start_run_session(
         self, run_id: str, spec: SessionSpec, role: str, context: str | None
@@ -501,6 +526,12 @@ class RunHost:
         receipt: ActivationReceipt,
     ) -> None:
         """出生任务体：SO 激活成员；失败发失败回执，成功幂等回退挂靠并补记 context。"""
+        receipt.settle(await self._activate_member(run_id, spec, role, context))
+
+    async def _activate_member(
+        self, run_id: str, spec: SessionSpec, role: str, context: str | None
+    ) -> SessionActivated:
+        """复用旧成员激活与归属写入顺序。"""
         birth_kwargs: dict[str, Any] = {}
         if spec.plugin_metadata:
             # 溯源元数据随出生参数入 pool（事后直改的替代通道）
@@ -511,15 +542,9 @@ class RunHost:
                 **birth_kwargs,
             )
         except Exception as e:
-            receipt.settle(
-                SessionActivated(
-                    session_id=spec.name,
-                    context=context,
-                    ok=False,
-                    error=f"{type(e).__name__}: {e}",
-                ),
+            return SessionActivated(
+                session_id=spec.name, context=context, ok=False, error=f"{type(e).__name__}: {e}"
             )
-            return
         # 激活钩子路径已落归属行；此处幂等回退并补记 context（成员标签）
         with contextlib.suppress(Exception):
             await self._affiliation.attach(session.id, run_id, role=role, context=context)
@@ -527,9 +552,7 @@ class RunHost:
             # 走归属服务（行 + 缓存同写）：事件打戳与结局回执都从缓存取
             # context，只写行会让驱动侧按旧 context 对不上账
             await self._affiliation.set_context(session.id, context)
-        receipt.settle(
-            SessionActivated(session_id=session.id, context=context, ok=True),
-        )
+        return SessionActivated(session_id=session.id, context=context, ok=True)
 
     async def _restart_run_session(
         self,
