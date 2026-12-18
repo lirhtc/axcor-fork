@@ -1211,7 +1211,6 @@ async def run_surrogate_snapshot(
 
 async def dispatch_session_action(
     host: RunHost,
-    orchestrator: Any,
     notify: Callable[[str, RunNotification], None],
     rt: RunRuntime,
     action: RunAction,
@@ -1236,10 +1235,7 @@ async def dispatch_session_action(
         rt.await_tasks.add(task)
         task.add_done_callback(rt.await_tasks.discard)
     elif isinstance(action, ReplaySessionOutcome):
-        event = await asyncio.to_thread(
-            orchestrator.event_router.get_latest_session_outcome_sync,
-            action.session_id,
-        )
+        event = await host.latest_session_outcome(action.session_id)
         outcome = parse_session_outcome(event.data) if event is not None else None
         notify(rt.run_id, SessionOutcomeReplayed(action.session_id, outcome))
     elif isinstance(action, DiscardSession):

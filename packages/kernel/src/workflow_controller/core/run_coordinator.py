@@ -467,7 +467,7 @@ class _RecoveryService:
         self,
         coordinator: RunCoordinator,
         run_store: RunStore,
-        orchestrator: Orchestrator,
+        host: RunHost,
         factories: Mapping[str, RunDriverFactory],
         guarded_call: Callable[..., Awaitable[RunDriver]],
         spawner: Callable[..., None],
@@ -475,7 +475,7 @@ class _RecoveryService:
     ) -> None:
         self._coord = coordinator
         self._run_store = run_store
-        self._orch = orchestrator
+        self._host = host
         self._factories = dict(factories)
         self._guarded_call = guarded_call
         self._spawner = spawner
@@ -490,7 +490,7 @@ class _RecoveryService:
             # 成员对账不触碰账面，先于账面守卫：runs 族表缺失的旧库升级形态
             # 不因此漏掉 reviewer 重建（全新安装时名册为空，零成本 no-op）
             await self._members.reconcile(
-                [s.id for s in self._orch.pool.list_sessions()],
+                self._host.loaded_session_ids(),
                 self._reconcile_member,
             )
         if not await self._run_store.has_runs_table():
@@ -504,7 +504,7 @@ class _RecoveryService:
 
     async def _reconcile_member(self, session_id: str) -> None:
         """名册成员对账：按持久化 profile 重建 reviewer 快照（进程重启后不缺位）。"""
-        await self._orch.ensure_reviewer_snapshot(session_id)
+        await self._host.ensure_reviewer_snapshot(session_id)
 
     async def _recover_run(self, run: RunRecord, *, disabled: frozenset[str]) -> None:
         """单 run 恢复管线：分类判定 → 无驱动 run 状态重算 → 驱动重建 → 续跑。"""
@@ -583,7 +583,7 @@ class RunCoordinator:
         decide_timeout_s: float = DECIDE_TIMEOUT_S,
         workspace_drain_hook: BackgroundDrainHook | None = None,
     ) -> None:
-        self._orch = orchestrator
+        self._project_dir = lambda: orchestrator.default_project_dir
         self._run_store = run_store
         self._bus = bus
         # 工作区闸门的可注入后台写进程排空回调（后台写者清单接线前默认无）
@@ -607,11 +607,19 @@ class RunCoordinator:
         self._recovery = _RecoveryService(
             self,
             run_store,
-            orchestrator,
+            self._host,
             self._driver_factories,
             self._guarded_factory_call,
             self._spawn,
             self._reconcile_recovered_run_state,
+        )
+        self._build_export_service = lambda: _rc_helpers.build_export_service(
+            self._run_store,
+            orchestrator.event_router.default_store,
+            self.run_data_root,
+            self._driver_factories.get,
+            self._guarded_factory_call,
+            orchestrator.config,
         )
         self._export_service: RunExportService | None = None
         self._export_service_guard = threading.Lock()
@@ -641,7 +649,7 @@ class RunCoordinator:
 
     def runs_data_root(self) -> Path:
         """项目级 run 数据根（各 run 根的父级）。"""
-        return (self._orch.default_project_dir / ".workflow-controller" / "runs").resolve()
+        return (self._project_dir() / ".workflow-controller" / "runs").resolve()
 
     def run_data_root(self, run_id: str) -> Path:
         """run 数据根目录（run 根，程序与产物的家）。"""
@@ -716,14 +724,7 @@ class RunCoordinator:
             # check-then-set，防两线程各建实例、同 run 串行锁被绕过。
             with self._export_service_guard:
                 if self._export_service is None:
-                    self._export_service = _rc_helpers.build_export_service(
-                        self._run_store,
-                        self._orch.event_router.default_store,
-                        self.run_data_root,
-                        self._driver_factories.get,
-                        self._guarded_factory_call,
-                        self._orch.config,
-                    )
+                    self._export_service = self._build_export_service()
         return await self._export_service.export_run(
             run_id,
             archive=archive,
@@ -830,7 +831,7 @@ class RunCoordinator:
             return
         for sid in session_ids:
             self._affiliation.evict(sid)
-            self._orch.discard_deleted_session(sid)
+            self._host.discard_deleted_session(sid)
 
     async def list_run_sessions(self, run_id: str) -> list[RunSessionInfo]:
         """run 名下 session 成员当前事实视图。"""
@@ -871,7 +872,7 @@ class RunCoordinator:
     async def pause_run_session(self, run_id: str, session_id: str) -> None:
         """成员级暂停：用户档记账 + 驱动通知。"""
         await self._require_run_session(run_id, session_id)
-        await self._orch.pause_session(session_id)
+        await self._host.pause_session(session_id)
         await self._run_store.set_session_paused_by(run_id, session_id, "user")
         self._notify_session_control_applied(run_id, session_id, "pause")
 
@@ -884,9 +885,9 @@ class RunCoordinator:
             session_id,
             in_runtimes=run_id in self._runtimes,
             stop_marked=run_id in self._stop_marked,
-            is_resumable=self._orch.is_resumable,
+            is_resumable=self._host.is_resumable,
         )
-        await self._orch.resume_session(session_id)
+        await self._host.resume_session(session_id)
         await self._run_store.set_session_paused_by(run_id, session_id, None)
         self._notify_session_control_applied(run_id, session_id, "resume")
 
@@ -895,13 +896,13 @@ class RunCoordinator:
     async def stop_run_session(self, run_id: str, session_id: str) -> None:
         """成员级停止：驱动通知。"""
         await self._require_run_session(run_id, session_id)
-        await self._orch.stop_session(session_id)
+        await self._host.stop_session(session_id)
         self._notify_session_control_applied(run_id, session_id, "stop")
 
     async def inject_run_session(self, run_id: str, session_id: str, prompt: str) -> None:
         """成员级定向注入：驱动通知。"""
         await self._require_run_session(run_id, session_id)
-        await self._orch.inject_prompt(session_id, prompt)
+        await self._host.inject_session_prompt(session_id, prompt)
         self._notify_session_control_applied(run_id, session_id, "inject")
 
     async def send_run_session(
@@ -921,13 +922,9 @@ class RunCoordinator:
         """
         await self._require_run_session(run_id, session_id)
         run = await self._run_store.get(run_id)
-        # 同步 SQLite 读不上事件循环：经 Orchestrator 缝隙走线程池
-        if self._orch.pool.get(session_id) is None and not await asyncio.to_thread(
-            self._orch.restore_session_from_store,
-            session_id,
-        ):
+        if not await self._host.ensure_session_loaded(session_id):
             raise ValueError(f"session not found: {session_id}")
-        await self._orch.inject_prompt(session_id, prompt)
+        await self._host.inject_session_prompt(session_id, prompt)
         self._notify_session_control_applied(run_id, session_id, "inject")
         if not allow_resume:
             return False
@@ -936,7 +933,7 @@ class RunCoordinator:
             and run_id in self._runtimes
             and run_id not in self._stop_marked
         )
-        if can_resume and self._orch.is_resumable(session_id):
+        if can_resume and self._host.is_resumable(session_id):
             try:
                 await self.resume_run_session(run_id, session_id)
             except (MemberResumeDeniedError, ValueError, RunNotFoundError, SessionNotInRunError):
@@ -1011,35 +1008,35 @@ class RunCoordinator:
 
     def session_is_resumable(self, session_id: str) -> bool:
         """成员是否可恢复。"""
-        return self._orch.is_resumable(session_id)
+        return self._host.is_resumable(session_id)
 
     def session_is_pausable(self, session_id: str) -> bool:
         """成员是否可挂起。"""
-        return self._orch.is_pausable(session_id)
+        return self._host.is_pausable(session_id)
 
     def session_is_terminal(self, session_id: str) -> bool:
         """成员是否已终态。"""
-        return self._orch.is_terminal(session_id)
+        return self._host.is_terminal(session_id)
 
     def get_session_facts(self, session_id: str) -> SessionFacts | None:
         """成员运行事实（不在池返回 None）。"""
-        return self._orch.get_session_facts(session_id)
+        return self._host.get_session_facts(session_id)
 
     async def resume_session(self, session_id: str) -> None:
         """恢复成员 session。"""
-        await self._orch.resume_session(session_id)
+        await self._host.resume_session(session_id)
 
     async def pause_session(self, session_id: str) -> None:
         """挂起成员 session。"""
-        await self._orch.pause_session(session_id)
+        await self._host.pause_session(session_id)
 
     async def stop_session(self, session_id: str) -> None:
         """停止成员 session。"""
-        await self._orch.stop_session(session_id)
+        await self._host.stop_session(session_id)
 
     async def inject_session_prompt(self, session_id: str, prompt: str) -> None:
         """向成员 session 注入 prompt。"""
-        await self._orch.inject_prompt(session_id, prompt)
+        await self._host.inject_session_prompt(session_id, prompt)
 
     async def kill_run_processes(self, run_id: str) -> None:
         """杀 run 键全部进程。"""
@@ -1180,7 +1177,7 @@ class RunCoordinator:
     def _run_session_info(self, row: Any, rt: RunRuntime | None) -> RunSessionInfo:
         """记录归属行叠池内实时态，组装 world/API 共用的 RunSessionInfo。"""
         return _rc_helpers.build_run_session_info(
-            row, self._orch.get_session_facts(row.session_id), rt
+            row, self._host.get_session_facts(row.session_id), rt
         )
 
     async def _require_run_session(self, run_id: str, session_id: str) -> None:
@@ -1205,7 +1202,7 @@ class RunCoordinator:
             if not getattr(factory, "discard_terminal_sessions_at_boot", False):
                 continue
             for member in await self._run_store.list_run_sessions(run.run_id):
-                self._orch.discard_terminal_session(member.session_id)
+                self._host.discard_terminal_session(member.session_id)
 
     async def _reconcile_recovered_run_state(self, run: RunRecord) -> None:
         """boot 后无驱动 run 的状态重算：隐式投影随 ghost 事实、容器全员终态即收尾。"""
@@ -1358,7 +1355,7 @@ class RunCoordinator:
         """implicit 投影唯一写点：任一成员运行→running，否则 paused(projection)；有变才写。"""
         any_running = False
         for row in await self._run_store.list_run_sessions(run_id):
-            facts = self._orch.get_session_facts(row.session_id)
+            facts = self._host.get_session_facts(row.session_id)
             if facts is not None and facts.state == "running":
                 any_running = True
                 break
@@ -1379,15 +1376,15 @@ class RunCoordinator:
         if run.kind != RunKind.CONTAINER or run.status in TERMINAL_STATUSES:
             return
         session_ids = await self._run_store.list_session_ids(run_id)
-        final = self._ghost_final if ghost_recalc else self._orch.is_terminal
+        final = self._ghost_final if ghost_recalc else self._host.is_terminal
         # 重启窗内的终态是瞬态（session 平面直通重启的 stop→重激活之间），不计收口
-        if all(final(sid) and not self._orch.is_restarting(sid) for sid in session_ids):
+        if all(final(sid) and not self._host.is_restarting(sid) for sid in session_ids):
             with contextlib.suppress(Exception):
                 await self._run_store.finish(run_id, RunStatus.COMPLETED)
 
     def _ghost_final(self, sid: str) -> bool:
         """boot 重算的成员终态谓词：ghost 无活运行时，非 running 且非用户暂停即计终态。"""
-        return _rc_helpers.is_ghost_final(self._orch.get_session_facts(sid))
+        return _rc_helpers.is_ghost_final(self._host.get_session_facts(sid))
 
     async def _apply_pause_state(
         self,
@@ -1409,7 +1406,7 @@ class RunCoordinator:
         no_members_before_first_round = not rt.session_ids and rt.rounds < 1
         if has_in_flight_or_deferred or no_members_before_first_round:
             return False
-        return all(self._orch.is_terminal(sid) for sid in rt.session_ids)
+        return all(self._host.is_terminal(sid) for sid in rt.session_ids)
 
     def _should_defer(self, rt: RunRuntime, action: RunAction, *, terminal: bool) -> bool:
         """派发点冻结与准入门：终态轮冻 Start 类；暂停窗冻 Start 类与进程；容量不足挂起。"""
@@ -1670,7 +1667,6 @@ class RunCoordinator:
         """成员类动作派发；返回 False 表示 action 不属本组。"""
         return await _rc_helpers.dispatch_session_action(
             self._host,
-            self._orch,
             self._notify,
             rt,
             action,

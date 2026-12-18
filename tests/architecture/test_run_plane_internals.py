@@ -91,3 +91,20 @@ def test_coord_private_access_ratchet() -> None:
         f"组件对 coord._ 的耦合计数上升到 {count}（预算 {_COORD_PRIVATE_ACCESS_BUDGET}）："
         "新依赖请经构造注入或走协调器公共面；确需上调须评审并同步调大预算"
     )
+
+
+def test_coordinator_uses_host_for_member_execution() -> None:
+    """协调器与派发助手不得自行访问会话池、执行注册表或宿主私有资源。"""
+    for path in (COORDINATOR, COORDINATOR.with_name("run_coordinator_helpers.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Attribute):
+                assert node.attr not in {
+                    "_orch",
+                    "_processes",
+                    "_timers",
+                    "_supervised",
+                    "_loop_tasks",
+                    "_loops",
+                }, (path, node.lineno)
+                if ast.unparse(node.value) in {"orchestrator", "self._host", "host"}:
+                    assert node.attr != "pool", (path, node.lineno)
