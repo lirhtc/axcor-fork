@@ -24,7 +24,6 @@ import json
 import logging
 import threading
 import time
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import anyio
@@ -32,6 +31,7 @@ from fastapi import APIRouter, Request
 from sse_starlette.sse import EventSourceResponse
 
 from workflow_controller.api.http.routes.common import compose_config_dict
+from workflow_controller.api.subscription import EventSubscription
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Callable
@@ -68,87 +68,6 @@ def _cached_snap(request: Request, key: str, builder: Callable[[], Any]) -> Any:
                 cache = _SnapshotCache()
                 state.sse_snapshot_cache = cache
     return cache.get(key, builder)
-
-
-@dataclass
-class _SSECursors:
-    """SSE 流两端的增量游标（跨轮次共享的可变状态）。"""
-
-    event_cursor: str = ""
-    run_event_cursor: str | None = ""
-
-
-async def _sse_replay(api: Any, cursors: _SSECursors) -> AsyncIterator[dict[str, str]]:
-    """首次连接回放最近 50 个事件；游标记入 cursors 供后续增量。"""
-    try:
-        cursors.event_cursor = await asyncio.to_thread(api.event.snapshot_cursor)
-        replay_events = await asyncio.to_thread(
-            api.event.get_recent_at_cursor, cursors.event_cursor, 50
-        )
-        for event in replay_events:
-            yield {
-                "event": "claude_event",
-                "data": json.dumps(event.__dict__, default=str),
-            }
-    except Exception:
-        log.exception("SSE replay failed — continuing with incremental only")
-
-
-async def _sse_run_cursor_snapshot(api: Any) -> str | None:
-    """run 键事件初始游标（当前最大值）；重试一次仍失败返回 None 跳过该段。"""
-    try:
-        return await asyncio.to_thread(api.event.snapshot_run_event_cursor)
-    except Exception:
-        try:
-            return await asyncio.to_thread(api.event.snapshot_run_event_cursor)
-        except Exception:
-            log.exception("SSE run event cursor snapshot failed — skipping run_events push")
-            return None
-
-
-async def _sse_event_segments(api: Any, cursors: _SSECursors) -> AsyncIterator[dict[str, str]]:
-    """增量事件段：claude_event + run_events（run_events 表增量；消费端按 run_id 分桶）。
-
-    每段独立 try/except：单段异常（如 sqlite3.OperationalError）只跳过本段；
-    CancelledError / GeneratorExit 属 BaseException 不被 ``except Exception`` 捕获，
-    正常向上传播到外层生成器关闭逻辑。同步 DB 调用走 to_thread（见下）。
-    """
-    try:
-        cursors.event_cursor, new_events = await asyncio.to_thread(
-            api.event.get_since_cursor, cursors.event_cursor
-        )
-        for event in new_events:
-            yield {
-                "event": "claude_event",
-                "data": json.dumps(event.__dict__, default=str),
-            }
-    except Exception as e:
-        log.debug("SSE claude_event segment failed: %s", e)
-
-    if cursors.run_event_cursor is not None:
-        try:
-            cursors.run_event_cursor, run_events = await asyncio.to_thread(
-                api.event.get_run_events_since_cursor, cursors.run_event_cursor
-            )
-            for row in run_events:
-                yield {
-                    "event": "claude_event",
-                    "data": json.dumps(
-                        {
-                            "rowid": row["id"],
-                            "session_id": "",
-                            "run_id": row["run_id"],
-                            "context": row["context"],
-                            "event_type": row["event_type"],
-                            "iteration": 0,
-                            "timestamp": row["timestamp"],
-                            "data": row["data"],
-                        },
-                        default=str,
-                    ),
-                }
-        except Exception as e:
-            log.debug("SSE run_events segment failed: %s", e)
 
 
 async def _sse_state_segments(api: Any, request: Request) -> AsyncIterator[dict[str, str]]:
@@ -275,6 +194,15 @@ async def _sse_loop_segment(api: Any, request: Request) -> AsyncIterator[dict[st
         log.debug("SSE loop_update segment failed: %s", e)
 
 
+async def _event_frames(rows: AsyncIterator[dict[str, Any]]) -> AsyncIterator[dict[str, str]]:
+    """单条事件不能编码时保持其余推送段可用。"""
+    async for row in rows:
+        try:
+            yield {"event": "claude_event", "data": json.dumps(row, default=str)}
+        except Exception:
+            log.exception("SSE event encoding failed")
+
+
 async def event_stream(
     request: Request, shutdown_event: anyio.Event
 ) -> AsyncGenerator[dict[str, str], None]:
@@ -284,12 +212,9 @@ async def event_stream(
     服务端 shutdown（shutdown_event 置位）时在退出前发 server_reload farewell。
     """
     api = request.app.state.api
-    cursors = _SSECursors()
-    async for item in _sse_replay(api, cursors):
+    subscription = EventSubscription(api.event)
+    async for item in _event_frames(subscription.replay()):
         yield item
-    # run 键事件游标从当前最大值起（连接前的不回放，走各端 cursor 拉取）；快照
-    # 失败不能回退到 0（_decode_cursor 把非法游标解成 0 会触发整表逐拍全量回放）。
-    cursors.run_event_cursor = await _sse_run_cursor_snapshot(api)
     try:
         while True:
             if await request.is_disconnected():
@@ -303,7 +228,7 @@ async def event_stream(
                 break
 
             # 所有同步 DB 调用走 to_thread，避免阻塞事件循环导致 Ctrl+C 无响应。
-            async for item in _sse_event_segments(api, cursors):
+            async for item in _event_frames(subscription.poll()):
                 yield item
             async for item in _sse_state_segments(api, request):
                 yield item

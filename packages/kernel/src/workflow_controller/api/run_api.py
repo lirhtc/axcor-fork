@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
+from workflow_controller.api.run_exports import RunExports
 from workflow_controller.core.run_coordinator import RunConfig
 from workflow_controller.core.run_export import (
     RunExportFailedError,
@@ -118,6 +119,7 @@ class RunAPI:
     def __init__(
         self, coordinator: RunCoordinator, events_cursor: RunEventsCursor | None = None
     ) -> None:
+        self.exports = RunExports(self)
         self._coord = coordinator
         self._events_cursor = events_cursor
 

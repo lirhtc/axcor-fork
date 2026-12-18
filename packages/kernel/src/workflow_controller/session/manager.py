@@ -32,7 +32,8 @@ logger = logging.getLogger(__name__)
 
 
 class SessionPool:
-    def __init__(self) -> None:
+    def __init__(self, *, default_runtime: str | None = None) -> None:
+        self._default_runtime = default_runtime
         self._sessions: dict[str, Session] = {}
         self._configs: dict[str, SessionConfig] = {}
         self._event_router: Any = None  # EventStoreRouter, set via set_event_router()
@@ -111,6 +112,7 @@ class SessionPool:
             role=config.role,
             config=config,
         )
+        session.default_runtime = self._default_runtime
         if plugin_metadata:
             session.plugin_metadata.update(plugin_metadata)
         self._sessions[session.id] = session
@@ -316,6 +318,7 @@ class SessionPool:
             session = _ghost_session_from_entry(
                 entry, preserve_terminal_state=preserve_terminal_state
             )
+            session.default_runtime = self._default_runtime
             self._sessions[sid] = session
             self._configs[session.config.name] = session.config
             return True

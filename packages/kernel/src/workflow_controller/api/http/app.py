@@ -151,6 +151,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     try:
         app.state.api = api
+        app.state.sse_snapshot_cache = None
         register_plugin_routers(app, api)
         log.info("%s HTTP API started on project_dir=%s", app.title, context.config.project_dir)
         yield

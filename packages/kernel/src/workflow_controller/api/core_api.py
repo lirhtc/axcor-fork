@@ -117,9 +117,6 @@ async def boot(
     """
     from workflow_controller.core.auth_rotator import AuthRotator, default_config_dir
     from workflow_controller.core.orchestrator import Orchestrator as _Orchestrator
-    from workflow_controller.driver.factory import set_config_runtime
-
-    set_config_runtime(config.runtime)
 
     cfg_dir = settings_dir or default_config_dir()
     auth_rotator = AuthRotator(
@@ -162,7 +159,17 @@ async def boot(
         unregistered = coordinator
         await coordinator.recover_at_boot()
         # run 平面关停接入 orchestrator 关停序（session 运行时与池停止之前）
-        orch.register_shutdown_step(coordinator.shutdown)
+        api: CoreAPI | None = None
+
+        async def stop_runs() -> None:
+            """装配未完成也必须释放已恢复的 Run。"""
+            try:
+                if api is not None:
+                    api.run.exports.close()
+            finally:
+                await coordinator.shutdown()
+
+        orch.register_shutdown_step(stop_runs)
         unregistered = None
         api = create_core_api(orch, config_path, coordinator)
         # 把 ConfigAPI 注入 orchestrator，供插件按需取用（如删除重建 session 时

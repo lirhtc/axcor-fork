@@ -24,7 +24,8 @@ from fastapi import HTTPException
 if TYPE_CHECKING:
     from pathlib import Path
 
-from workflow_controller.api.http.routes import runs_routes as rr
+from types import SimpleNamespace
+
 from workflow_controller.api.http.routes.runs_routes import (
     export_cancel,
     export_download,
@@ -32,6 +33,7 @@ from workflow_controller.api.http.routes.runs_routes import (
     export_run,
 )
 from workflow_controller.api.run_api import RunAPI, RunApiNotFoundError
+from workflow_controller.api.run_exports import RunExports
 from workflow_controller.core.runs import RunKind, RunStatus
 
 
@@ -65,10 +67,10 @@ def _make_export_zip(tmp_path: Path) -> tuple[Path, Path]:
 
 async def test_export_endpoint_rejection_mapping() -> None:
     """路由面：404 不在账 / 409 形态拒绝（复用 core 拒绝策略而非字符串比对）。"""
-    from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
     def _invoke(fake_api):
+        fake_api.run.exports = RunExports(fake_api.run)
         request = SimpleNamespace(
             app=SimpleNamespace(state=SimpleNamespace(api=fake_api)),
         )
@@ -100,11 +102,10 @@ async def test_export_endpoint_rejection_mapping() -> None:
 
 async def test_export_endpoint_starts_background_task(monkeypatch) -> None:
     """路由面：合法 run 返回 task_id 并登记异步任务（不触真实导出线程）。"""
-    from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
-    monkeypatch.setattr(rr, "_run_export_task", lambda *a, **k: None)
-    monkeypatch.setattr(rr, "_start_exports_janitor_locked", lambda: None)
+    monkeypatch.setattr(RunExports, "_execute", lambda *a, **k: None)
+    monkeypatch.setattr(RunExports, "_schedule", lambda self: None)
     ok_api = SimpleNamespace(
         run=SimpleNamespace(
             get_run=AsyncMock(
@@ -116,59 +117,67 @@ async def test_export_endpoint_starts_background_task(monkeypatch) -> None:
             export_refusal_reason=RunAPI.export_refusal_reason,
         )
     )
+    ok_api.run.exports = RunExports(ok_api.run)
+    tasks = getattr(ok_api.run.exports, "_tasks")
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(api=ok_api)))
     try:
         resp = await export_run(request, "r1")
         assert "task_id" in resp
-        assert getattr(rr, "_EXPORT_TASKS")[resp["task_id"]]["run_id"] == "r1"
-        assert getattr(rr, "_EXPORT_TASKS")[resp["task_id"]]["status"] == "running"
+        with pytest.raises(LookupError):
+            RunAPI(None).exports.progress("r1", resp["task_id"])
+        assert tasks[resp["task_id"]]["run_id"] == "r1"
+        assert tasks[resp["task_id"]]["status"] == "running"
     finally:
-        getattr(rr, "_EXPORT_TASKS").clear()
+        tasks.clear()
 
 
 async def test_export_progress_cancel_download_contract(tmp_path, monkeypatch) -> None:
     """异步导出子端点：404 未登记 / 409 未就绪 / 下载头与注册表回收 / 取消不误删目录。"""
     from fastapi.responses import FileResponse
 
+    run = RunAPI(None)
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(api=SimpleNamespace(run=run)))
+    )
+    tasks = getattr(run.exports, "_tasks")
+
     with pytest.raises(HTTPException) as ei:
-        await export_progress("r1", "missing")
+        await export_progress(request, "r1", "missing")
     assert ei.value.status_code == 404
     with pytest.raises(HTTPException) as ei:
-        await export_cancel("r1", "missing")
+        await export_cancel(request, "r1", "missing")
     assert ei.value.status_code == 404
     with pytest.raises(HTTPException) as ei:
-        await export_download("r1", "missing")
+        await export_download(request, "r1", "missing")
     assert ei.value.status_code == 404
 
-    getattr(rr, "_EXPORT_TASKS")["t1"] = _export_task_row("r1", status="running", total=3)
+    tasks["t1"] = _export_task_row("r1", status="running", total=3)
     try:
         with pytest.raises(HTTPException) as ei:
-            await export_download("r1", "t1")
+            await export_download(request, "r1", "t1")
         assert ei.value.status_code == 409
 
         zip_path, keep = _make_export_zip(tmp_path)
 
-        getattr(rr, "_EXPORT_TASKS")["t1"]["status"] = "done"
-        getattr(rr, "_EXPORT_TASKS")["t1"]["zip_path"] = str(zip_path)
-        getattr(rr, "_EXPORT_TASKS")["t1"]["result"] = {"members": 7, "relations": 3, "sessions": 2}
+        tasks["t1"]["status"] = "done"
+        tasks["t1"]["zip_path"] = str(zip_path)
+        tasks["t1"]["result"] = {"members": 7, "relations": 3, "sessions": 2}
 
-        resp = await export_download("r1", "t1")
+        resp = await export_download(request, "r1", "t1")
         assert isinstance(resp, FileResponse)
         assert resp.headers["X-Export-Members"] == "7"
         assert resp.headers["X-Export-Relations"] == "3"
         assert resp.headers["X-Export-Sessions"] == "2"
         assert resp.headers["X-Export-Complete"] == "false"
-        assert "t1" not in getattr(rr, "_EXPORT_TASKS")  # 下载即回收注册表项
+        assert "t1" not in tasks  # 下载即回收注册表项
         # 单测不发送响应、BackgroundTask 不执行，生产路径下载后会删 zip；
         # 这里只断言不误删整个 export 目录（keep 仍保留）
         assert zip_path.is_file() and keep.is_file()
 
         # 取消已产出任务：只删 zip 文件，不动同目录其他文件
-        getattr(rr, "_EXPORT_TASKS")["t2"] = _export_task_row(
-            "r1", status="done", total=1, zip_path=str(zip_path)
-        )
-        await export_cancel("r1", "t2")
+        tasks["t2"] = _export_task_row("r1", status="done", total=1, zip_path=str(zip_path))
+        await export_cancel(request, "r1", "t2")
         assert not zip_path.is_file()
         assert keep.is_file()
     finally:
-        getattr(rr, "_EXPORT_TASKS").clear()
+        tasks.clear()

@@ -118,7 +118,10 @@ class FeedbackEvaluator:
         model: str | None = None,
         max_feedback_chars: int = 2000,
         provider_index: int | None = None,
+        *,
+        default_runtime: str | None = None,
     ) -> None:
+        self._default_runtime = default_runtime
         self._model = model
         self._max_feedback_chars = max_feedback_chars
         self._summaries: dict[str, str] = {}
@@ -328,7 +331,7 @@ class FeedbackEvaluator:
             else {}
         )
 
-        driver = create_driver()
+        driver = create_driver(self._default_runtime) if self._default_runtime else create_driver()
         binding = (
             self._auth_rotator.resolve_provider_binding(self._provider_index)
             if self._auth_rotator is not None and self._provider_index is not None

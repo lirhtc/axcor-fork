@@ -59,10 +59,9 @@ def _seed_export_task(
     zip_path: str | None = None,
 ) -> CoreApiMutation:
     """改写：向导出注册表登记一个任务，供进度/下载/取消端点行为断言。"""
-    from workflow_controller.api.http.routes import runs_routes as rr
 
     def mutate(api: SimpleNamespace) -> None:
-        getattr(rr, "_EXPORT_TASKS")[task_id] = {
+        getattr(api.run.exports, "_tasks")[task_id] = {
             "run_id": run_id,
             "status": status,
             "done": 0,
@@ -110,6 +109,9 @@ def _fake_core_api() -> SimpleNamespace:
         inject_session=AsyncMock(return_value=None),
         send_session=AsyncMock(return_value=False),
     )
+    from workflow_controller.api.run_exports import RunExports
+
+    run.exports = RunExports(run)
     session = SimpleNamespace(
         start=AsyncMock(return_value={"session_id": "s1"}),
         stop=AsyncMock(return_value=None),

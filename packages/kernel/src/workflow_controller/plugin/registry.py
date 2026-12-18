@@ -25,6 +25,7 @@ import yaml
 
 from workflow_controller.plugin.base import FormatInterpreter, Plugin, PluginConfig
 from workflow_controller.plugin.context import PluginServices
+from workflow_controller.session.roster import PluginSessions
 
 if TYPE_CHECKING:
     from workflow_controller.hooks.server import HookServer
@@ -43,14 +44,14 @@ def default_user_plugin_config_dir() -> Path:
     return Path(user_config_dir("workflow-controller", appauthor=False)) / "plugins"
 
 
-def _event_query_factories(orchestrator: Any) -> dict[str, Any]:
+def _event_query_factories(orchestrator: Any, sessions: PluginSessions) -> dict[str, Any]:
     """事件与会话元数据查询端口实现（闭包捕获 orchestrator）。"""
 
     def get_session_events(session_id: str) -> list[Any]:
         return list(orchestrator.event_router.get_events_sync(session_id, iteration=None))
 
     def get_session_metadata(session_id: str) -> dict[str, Any] | None:
-        session = orchestrator.pool.get(session_id)
+        session = sessions.lookup.get(session_id)
         if session is None:
             return None
         config = session.config.model_dump(mode="json")
@@ -84,15 +85,19 @@ def _event_query_factories(orchestrator: Any) -> dict[str, Any]:
 def _driver_factories(orchestrator: Any) -> dict[str, Any]:
     """driver 创建/解析与 reviewer 配置端口实现。"""
 
-    def create_driver(*args: Any, **kwargs: Any) -> Any:
+    def default_runtime() -> str | None:
+        """独立 SDK 构造允许未配置宿主默认值。"""
+        return getattr(getattr(orchestrator, "config", None), "runtime", None)
+
+    def create_driver(runtime: str | None = None, **kwargs: Any) -> Any:
         from workflow_controller.driver.factory import create_driver as _create_driver
 
-        return _create_driver(*args, **kwargs)
+        return _create_driver(runtime or default_runtime(), **kwargs)
 
     def resolve_runtime(runtime: str | None) -> str:
         from workflow_controller.driver.factory import resolve_runtime as _resolve_runtime
 
-        return _resolve_runtime(runtime)
+        return _resolve_runtime(runtime, default=default_runtime())
 
     def find_plugin(name: str) -> Plugin | None:
         # 驱动工厂经端口解析当前活跃实例——toggle 重载换新实例后，构造期
@@ -137,7 +142,7 @@ def _driver_factories(orchestrator: Any) -> dict[str, Any]:
     }
 
 
-def _session_flow_factories(orchestrator: Any) -> dict[str, Any]:
+def _session_flow_factories(orchestrator: Any, sessions: PluginSessions) -> dict[str, Any]:
     """跨 session 流程编排端口：委托 orchestrator 公开原语，插件不摸宿主私有成员。"""
 
     async def start_session(config: Any, *, compose_prompt: bool = True) -> Any:
@@ -186,7 +191,7 @@ def _session_flow_factories(orchestrator: Any) -> dict[str, Any]:
         )
 
     async def persist_session(session: Any) -> None:
-        await orchestrator.pool.persist(session)
+        await sessions.persist(session)
 
     return {
         "session_starter": start_session,
@@ -200,14 +205,14 @@ def _session_flow_factories(orchestrator: Any) -> dict[str, Any]:
     }
 
 
-def _session_lookup_factories(orchestrator: Any) -> dict[str, Any]:
+def _session_lookup_factories(orchestrator: Any, sessions: PluginSessions) -> dict[str, Any]:
     """session/事件面端口（agent_traceback 检查点重放与重建消费）与 subagent 端口。"""
 
     def find_session(session_id: str) -> Any:
-        return orchestrator.pool.get(session_id)
+        return sessions.lookup.get(session_id)
 
     def list_sessions() -> list[Any]:
-        return orchestrator.pool.list_sessions()
+        return sessions.lookup.list_sessions()
 
     async def load_roster_session(session_id: str) -> dict[str, Any] | None:
         return await orchestrator.event_router.get_session(session_id)
@@ -219,7 +224,7 @@ def _session_lookup_factories(orchestrator: Any) -> dict[str, Any]:
         await orchestrator.event_router.store_many(events)
 
     async def create_session(config: Any, **kwargs: Any) -> Any:
-        return await orchestrator.pool.create(config, **kwargs)
+        return await sessions.create(config, **kwargs)
 
     async def start_resumed_session(config: Any, **kwargs: Any) -> Any:
         return await orchestrator.start_session_with_resume(config, **kwargs)
@@ -315,18 +320,16 @@ def _handoff_factories(orchestrator: Any) -> dict[str, Any]:
     }
 
 
-def _build_plugin_services(orchestrator: Any) -> PluginServices:
-    """从 orchestrator 装配 plugin 能力端口。
-
-    端口实现侧访问 ``event_router.default_store`` / ``pool`` 属于宿主内部，
-    不在 plugin 源码扫描范围，故不触发属性边界门禁。plugin 侧只调端口。
-    """
+def _build_plugin_services(
+    orchestrator: Any, sessions: PluginSessions | None = None
+) -> PluginServices:
+    """初次安装与重建共享宿主委托，直接构造注册表时按需绑定。"""
+    sessions = sessions or PluginSessions.bind(orchestrator)
     services: dict[str, Any] = {}
+    for bind in (_event_query_factories, _session_flow_factories, _session_lookup_factories):
+        services.update(bind(orchestrator, sessions))
     for factories in (
-        _event_query_factories,
         _driver_factories,
-        _session_flow_factories,
-        _session_lookup_factories,
         _config_hook_factories,
         _handoff_factories,
     ):
@@ -343,7 +346,10 @@ class PluginRegistry:
         self,
         plugins_dir: Path | None = None,
         user_config_dir: Path | None = None,
+        *,
+        sessions: PluginSessions | None = None,
     ) -> None:
+        self._sessions = sessions
         self._plugins_dir = plugins_dir or _PLUGINS_DIR
         self._user_config_dir = user_config_dir
         self._plugins: list[Plugin] = []
@@ -464,12 +470,11 @@ class PluginRegistry:
 
         return None
 
-    @staticmethod
-    def _build_plugin_context(orchestrator: Any, hook_server: HookServer | None) -> Any:
+    def _build_plugin_context(self, orchestrator: Any, hook_server: HookServer | None) -> Any:
         """装配插件上下文（初始加载与运行时加载共用）。"""
         from workflow_controller.plugin.context import PluginContext
 
-        services = _build_plugin_services(orchestrator)
+        services = _build_plugin_services(orchestrator, self._sessions)
         return PluginContext(
             bus=orchestrator.bus,
             type_registry=orchestrator.bus.type_registry,

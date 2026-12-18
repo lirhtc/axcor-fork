@@ -24,7 +24,6 @@ import json
 import logging
 import os
 import shutil
-import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,14 +33,13 @@ from workflow_controller.config.reviewer import resolve_reviewer_thinking
 from workflow_controller.config.settings import AppConfig, SessionConfig, SessionReviewerConfig
 from workflow_controller.core.use_cases.session_input import (
     DirectWriteDeniedError,
-    DirectWritePolicy,
-    InjectPrompt,
-    SendMessage,
+    bind_session_input,
 )
+from workflow_controller.driver import opencode_sessions
 from workflow_controller.driver.anthropic_http import AnthropicHttpClient
-from workflow_controller.driver.opencode import _resolve_opencode_db_path
 from workflow_controller.kernel.core.session.runtime import delete_session
 from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
+from workflow_controller.session.roster import SessionRoster
 from workflow_controller.transcript.sources import (
     claude_config_dirs,
     resolve_claude_session_path,
@@ -97,23 +95,6 @@ def _path_mtime(path: Path) -> float:
         return 0.0
 
 
-def _parse_opencode_model(raw: str | None) -> str | None:
-    """Parse opencode model field (JSON or plain string) to 'provider/model'."""
-    if not raw:
-        return None
-    if raw.startswith("{"):
-        try:
-            m = json.loads(raw)
-            pid = m.get("providerID", "")
-            mid = m.get("id", "")
-            if pid and mid:
-                return f"{pid}/{mid}"
-            return mid or None
-        except (json.JSONDecodeError, TypeError):
-            pass
-    return raw
-
-
 def _first_user_message_text(entry: dict[str, Any]) -> str:
     """从 user 事件行提取文本（content 为块列表时拼接其中 text 块）。"""
     msg = entry.get("message", {})
@@ -123,41 +104,6 @@ def _first_user_message_text(entry: dict[str, Any]) -> str:
             b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"
         )
     return str(content)
-
-
-def _get_opencode_session_model(native_session_id: str) -> str | None:
-    """Get the model in 'provider/model' format from opencode DB."""
-    db_path = _resolve_opencode_db_path()
-    if not db_path or not db_path.exists():
-        return None
-    try:
-        conn = sqlite3.connect(str(db_path))
-        row = conn.execute("SELECT model FROM session WHERE id=?", (native_session_id,)).fetchone()
-        conn.close()
-        if not row or not row[0]:
-            return None
-        return _parse_opencode_model(str(row[0]))
-    except Exception:
-        return None
-
-
-def _get_opencode_session_title(native_session_id: str | None) -> str | None:
-    if not native_session_id:
-        return None
-    db_path = _resolve_opencode_db_path()
-    if not db_path:
-        return None
-    try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        conn.row_factory = sqlite3.Row
-        cur = conn.execute("SELECT title FROM session WHERE id = ?", (native_session_id,))
-        row = cur.fetchone()
-        conn.close()
-        if row and row["title"] and not row["title"].startswith("New session"):
-            return row["title"]
-    except sqlite3.Error:
-        pass
-    return None
 
 
 def _is_design_md_compliant_name(name: str) -> bool:
@@ -288,7 +234,7 @@ def _resolve_session_model(config: Any, native_session_id: str | None) -> str:
         and native_session_id is not None
         and native_session_id.startswith("ses_")
     ):
-        fb = _get_opencode_session_model(native_session_id)
+        fb = opencode_sessions.get_opencode_session_model(native_session_id)
         if fb:
             model = fb
     return model
@@ -532,65 +478,16 @@ class SessionAPI:
 
     def __init__(self, orchestrator: Orchestrator, config_path: Path | None = None) -> None:
         self._orch = orchestrator
+        self._roster = SessionRoster(orchestrator)
         self._config_path = config_path
-        self._direct_write = DirectWritePolicy(
-            resolve=lambda sid: orchestrator.affiliation.resolve(sid),
-            get_run=lambda rid: orchestrator.run_store.get(rid),
+        self._direct_write, self._inject_prompt, self._send_message = bind_session_input(
+            orchestrator
         )
-        self._inject_prompt = InjectPrompt(
-            self._direct_write, lambda sid, text: orchestrator.inject_prompt(sid, text)
-        )
-        self._send_message = SendMessage(self._direct_write, orchestrator)
 
     @staticmethod
     def list_opencode_sessions(directory: str = "") -> list[dict[str, Any]]:
-        """List importable sessions from the opencode DB, filtered by directory."""
-        db_path = _resolve_opencode_db_path()
-        if not db_path or not db_path.exists():
-            return []
-        try:
-            conn = sqlite3.connect(str(db_path))
-            if directory:
-                rows = conn.execute(
-                    """
-                    SELECT id, title, time_created, time_updated,
-                           tokens_input, tokens_output, cost, agent, model, directory
-                    FROM session
-                    WHERE (parent_id IS NULL OR parent_id = '')
-                      AND (directory = ? OR directory IS NULL OR directory = '')
-                    ORDER BY time_updated DESC
-                """,
-                    (directory,),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT id, title, time_created, time_updated,
-                           tokens_input, tokens_output, cost, agent, model, directory
-                    FROM session
-                    WHERE parent_id IS NULL OR parent_id = ''
-                    ORDER BY time_updated DESC
-                """,
-                    (),
-                ).fetchall()
-            conn.close()
-            return [
-                {
-                    "id": r[0],
-                    "title": r[1] or "Untitled",
-                    "created": r[2],
-                    "updated": r[3],
-                    "tokens": {"input": r[4] or 0, "output": r[5] or 0},
-                    "cost": r[6] or 0.0,
-                    "agent": r[7] or "default",
-                    "model": r[8] or "unknown",
-                    "directory": r[9] or ".",
-                }
-                for r in rows
-            ]
-        except Exception as e:
-            logger.exception("list_opencode_sessions failed: %s", e)
-            return []
+        """列出可导入的 OpenCode 会话。"""
+        return opencode_sessions.list_opencode_sessions(directory)
 
     @staticmethod
     def _loads_recent_events(s: object) -> bool:
@@ -606,7 +503,7 @@ class SessionAPI:
         return value == "idle" and getattr(s, "stop_reason", None) == "user_pause"
 
     def list_sessions(self) -> list[SessionInfo]:
-        sessions = self._orch.pool.list_sessions()
+        sessions = self._roster.lookup.list_sessions()
         result = []
         for s in sessions:
             events = None
@@ -629,22 +526,14 @@ class SessionAPI:
         return self._orch.running_loop_sessions()
 
     def get_session(self, session_id: str) -> SessionInfo | None:
-        s = self._orch.pool.get(session_id)
-        restored = False
-        if s is None:
-            s = self._orch.pool.restore_from_store(session_id)
+        with self._roster.detail(session_id) as s:
             if s is None:
                 return None
-            restored = True
-        self._sync_session_name(session_id)
-        info = SessionInfo.from_session(s, default_reviewer_mode=self._orch.reviewer_mode)
-        info.name = self._resolve_session_name(session_id)
-        self._populate_chain(info, session_id)
-        if restored:
-            # 按需恢复读后即弃：详情读不改变池驻留，反复查看旧终态
-            # 详情不会把内存池涨回去（抵消 DiscardSession 的省内存意图）
-            self._orch.pool.discard(session_id)
-        return info
+            self._sync_session_name(session_id)
+            info = SessionInfo.from_session(s, default_reviewer_mode=self._orch.reviewer_mode)
+            info.name = self._resolve_session_name(session_id)
+            self._populate_chain(info, session_id)
+            return info
 
     def effective_runtime(self, session_id: str) -> str:
         """Per-session effective runtime：session.config.runtime 为空时继承
@@ -653,7 +542,7 @@ class SessionAPI:
         """
         from workflow_controller.driver.factory import resolve_runtime
 
-        session = self._orch.pool.get(session_id)
+        session = self._roster.lookup.get(session_id)
         if session is None:
             return resolve_runtime(self._orch.config.runtime)
         session_runtime = getattr(getattr(session, "config", None), "runtime", None)
@@ -661,7 +550,7 @@ class SessionAPI:
 
     def transcript_context(self, session_id: str) -> dict[str, Any] | None:
         """读取内存或持久会话的转录定位字段，不恢复池驻留。"""
-        session = self._orch.pool.get(session_id)
+        session = self._roster.lookup.get(session_id)
         if session is None:
             row = self._orch.event_router.get_session_sync(session_id)
             if row is None:
@@ -793,7 +682,7 @@ class SessionAPI:
         """health 端点数据源：hook server 存活与 session 计数。"""
         return {
             "hook_server": self._orch.hook_server_active,
-            "sessions": len(self._orch.pool.list_sessions()),
+            "sessions": len(self._roster.lookup.list_sessions()),
         }
 
     async def start(
@@ -880,14 +769,14 @@ class SessionAPI:
 
     async def emit_outcome_for_reason(self, session_id: str, reason: str | None) -> None:
         """终态改判后按停止意图补发一条 session_outcome（同 session 多结局=阶段事实）。"""
-        session = self._orch.pool.get(session_id)
+        session = self._roster.lookup.get(session_id)
         if session is None:
             return
         await session.emit_outcome(outcome_kind_for_reason(reason))
 
     async def cancel_handoff_session(self, session_id: str) -> dict[str, Any]:
         """取消 handoff 会话：停运行时、改判 fail、落名册并补发结局事件。"""
-        session = self._orch.pool.get(session_id)
+        session = self._roster.lookup.get(session_id)
         if not session:
             return {"ok": False, "error": "Session not found"}
         if session.role != "handoff_agent":
@@ -895,13 +784,7 @@ class SessionAPI:
 
         # 先脱离 loop 再停止，避免 stop 异常被 loop 捕获
         await self._orch.deactivate_session(session, pause=False)
-        await self._orch.pool.stop(session_id)
-
-        session.result = "fail"
-        session.loop_status = "no"
-        session.stop_reason = "user_cancel"
-        await self._orch.pool.persist(session)
-
+        await self._roster.cancel_handoff(session)
         # pool.stop 已发过 stopped（user_pause）结局；改判 user_cancel+fail 是新的阶段事实，须再发一条
         await self.emit_outcome_for_reason(session_id, session.stop_reason)
         return {"ok": True}
@@ -945,10 +828,10 @@ class SessionAPI:
             raise ValueError(
                 f"clean_reconstruct must be 'workflow_controller', 'all', or None; got {clean_reconstruct!r}"
             )
-        target = self._orch.pool.get(session_id)
+        target = self._roster.lookup.get(session_id)
         await self._assert_session_writable(session_id)
         # 权限查询让出执行权期间，另一个删除可能已完成。不能把旧请求当作孤儿重删。
-        if self._orch.pool.get(session_id) is not target:
+        if self._roster.lookup.get(session_id) is not target:
             raise RuntimeError(f"session {session_id} changed during deletion")
         deleted: list[str] = []
         await self._delete_one(
@@ -964,11 +847,13 @@ class SessionAPI:
         Reads metadata + events from the opencode DB, creates a matching
         Workflow Controller Session, and stores the native_session_id so it can be resumed.
         """
-        db_path = _resolve_opencode_db_path()
+        db_path = opencode_sessions.database_path()
         if not db_path or not db_path.exists():
             raise ValueError(f"opencode DB not found at {db_path}")
 
-        title, directory, model, parts = _read_opencode_import_rows(db_path, opencode_session_id)
+        title, directory, model, parts = opencode_sessions.read_opencode_import_rows(
+            db_path, opencode_session_id
+        )
 
         # Create Workflow Controller session
         provider_index, reviewer = self._default_runtime_snapshot()
@@ -1156,7 +1041,7 @@ class SessionAPI:
 
     def list_subagent_types(self, session_id: str) -> list[str]:
         """Subagent types with an on-disk def for this session's project."""
-        session = self._orch.pool.get(session_id)
+        session = self._roster.lookup.get(session_id)
         if session is None:
             return []
         agents_dir = Path(getattr(session.config, "cwd", "")) / ".opencode" / "agents"
@@ -1410,11 +1295,7 @@ class SessionAPI:
 
     async def _create_import_session(self, config: SessionConfig, native_session_id: str) -> str:
         """按导入语义创建 session（idle/imported 终态，不接 loop），返回其 id。"""
-        session = await self._orch.pool.create(config)
-        session.native_session_id = native_session_id
-        session.loop_status = "no"
-        session.stop_reason = "imported"
-        return session.id
+        return await self._roster.import_session(config, native_session_id)
 
     async def _import_opencode_usage(
         self,
@@ -1428,12 +1309,7 @@ class SessionAPI:
         from datetime import UTC
         from datetime import datetime as _dt
 
-        conn2 = sqlite3.connect(str(db_path))
-        update_rows = conn2.execute(
-            "SELECT data FROM event WHERE aggregate_id=? AND type='session.updated.1' ORDER BY seq DESC LIMIT 1",
-            (opencode_session_id,),
-        ).fetchall()
-        conn2.close()
+        update_rows = opencode_sessions.latest_usage(db_path, opencode_session_id)
         if not update_rows:
             return
         try:
@@ -1462,14 +1338,14 @@ class SessionAPI:
             logger.warning("Failed to import token/cost data: %s", e, exc_info=True)
 
     def _resolve_session_name(self, session_id: str) -> str:
-        s = self._orch.pool.get(session_id)
+        s = self._roster.lookup.get(session_id)
         if s is None:
             return session_id[:12]
         name = s.name
         if _is_design_md_compliant_name(name):
             return name
         native_session_id = getattr(s, "native_session_id", None)
-        title = _get_opencode_session_title(native_session_id)
+        title = opencode_sessions.get_opencode_session_title(native_session_id)
         return title if title else name
 
     # ── project-dir-keyed global instructions (pre-session, Dashboard) ────
@@ -1487,14 +1363,14 @@ class SessionAPI:
 
         Handoff/continuation sessions keep their structured names.
         """
-        s = self._orch.pool.get(session_id)
+        s = self._roster.lookup.get(session_id)
         if s is None:
             return
         name = s.name
         if _is_design_md_compliant_name(name):
             return  # Keep structured names as-is
         native_session_id = getattr(s, "native_session_id", None)
-        title = _get_opencode_session_title(native_session_id)
+        title = opencode_sessions.get_opencode_session_title(native_session_id)
         if title and title != name:
             try:
                 self._orch.event_router.update_session_name_sync(session_id, title)
@@ -1553,11 +1429,11 @@ class SessionAPI:
         session 不在 pool 时（重启孤儿），从 event_router 预解析 birth_traceback
         （须在 sessions 行被删除前），注入事件 data 让插件清理能拿到 fork_root。
         """
-        session = self._orch.pool.get(session_id)
+        session = self._roster.lookup.get(session_id)
 
         def clean() -> dict[str, Any] | None:
             """清声明产物并在池行删除前取出生信息。"""
-            if self._orch.pool.get(session_id) is not session:
+            if self._roster.lookup.get(session_id) is not session:
                 raise RuntimeError(f"session {session_id} changed during deletion")
             if session is not None:
                 cwd = getattr(session.config, "cwd", None)
@@ -1593,41 +1469,12 @@ class SessionAPI:
             ownership=self._orch.session_deletion(session_id),
             stop=lambda: self._orch.stop_session(session_id),
             clean=clean,
-            remove=lambda: self._orch.pool.remove(session_id),
+            remove=lambda: self._roster.remove(session_id),
             reclaim=lambda: self._orch.reclaim_deleted_session_affiliation(session_id),
             notify=notify,
             erase=lambda: self._orch.event_router.delete_session(session_id),
         )
         deleted.append(session_id)
-
-
-def _read_opencode_import_rows(
-    db_path: Path, opencode_session_id: str
-) -> tuple[str, str, str, list[Any]]:
-    """读 opencode DB 的 session 行与消息 parts（含角色）；session 不存在抛 ValueError。"""
-    conn = sqlite3.connect(str(db_path))
-    row = conn.execute(
-        "SELECT id, title, time_created, time_updated, directory, model FROM session WHERE id=?",
-        (opencode_session_id,),
-    ).fetchone()
-    if not row:
-        conn.close()
-        raise ValueError(f"Session {opencode_session_id[:12]} not found")
-
-    parts = conn.execute(
-        """
-        SELECT p.data, p.time_created, json_extract(m.data, '$.role') as msg_role
-        FROM part p JOIN message m ON p.message_id = m.id
-        WHERE p.session_id=? ORDER BY p.time_created ASC
-    """,
-        (opencode_session_id,),
-    ).fetchall()
-    conn.close()
-
-    title = row[1] or "Imported Session"
-    directory = row[4] or "."
-    model = _parse_opencode_model(row[5]) or ""
-    return title, directory, model, parts
 
 
 def _opencode_part_event(
