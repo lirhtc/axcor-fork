@@ -281,7 +281,7 @@ class GitWorkspace:
         try:
             return (await self._run_repo_git(["rev-parse", "--verify", "--quiet", ref])).strip()
         except WorkspaceRepositoryError as exc:
-            # rev-parse --verify --quiet 仅在引用缺席时退出 1；其余退出码（如仓损坏 128）是真实故障
+            # rev-parse --verify --quiet 仅在引用缺失时退出 1；其余退出码（如仓损坏 128）是真实故障
             if exc.returncode == 1:
                 return None
             raise

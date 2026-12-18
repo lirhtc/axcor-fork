@@ -194,7 +194,7 @@ class RunHost:
         return {"exists": True, "value": raw if isinstance(raw, str) else json.dumps(raw)}
 
     def loaded_session_ids(self) -> list[str]:
-        """启动对账只暴露名册标识，不交出会话对象。"""
+        """启动核对只暴露会话标识，不交出会话对象。"""
         return [session.id for session in self._orch.pool.list_sessions()]
 
     async def ensure_session_loaded(self, session_id: str) -> bool:

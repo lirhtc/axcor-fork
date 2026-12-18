@@ -229,7 +229,7 @@ class _GroupControlEngine:
         status, reason = next_pause_gear("resume_run", run.status, run.pause_reason)
         rt = coord.get_runtime(run_id)
         if rt is None and run.kind == RunKind.WORKFLOW:
-            # 恢复错误由逐 Run 对账隔离，不能经组恢复绕过未通过的工作区核对。
+            # 恢复错误由逐 Run 核对隔离，不能经组恢复绕过未通过的工作区核对。
             await coord.check_workspace_resume(run)
             rt = coord.get_runtime(run_id)
         await coord.apply_pause_state(run_id, rt, status, reason)
