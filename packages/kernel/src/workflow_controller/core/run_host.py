@@ -221,6 +221,11 @@ class RunHost:
         """按驱动策略释放已结束成员的内存副本。"""
         self._orch.discard_terminal_session(session_id)
 
+    def session_work_dir(self, session_id: str) -> str | None:
+        """工作区回滚时只取成员的执行目录，缺失成员没有目录。"""
+        session = self._orch.pool.get(session_id)
+        return session.config.cwd if session is not None else None
+
     def get_session_facts(self, session_id: str) -> SessionFacts | None:
         """读取成员状态快照。"""
         return self._orch.get_session_facts(session_id)

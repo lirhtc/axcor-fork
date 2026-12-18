@@ -1106,3 +1106,126 @@ async def test_prepare_after_drop_rejects_tree_config_mismatch(tmp_path: Path) -
         assert run_id not in getattr(h.coord, "_workspace_trees")  # 未以异配置重建树
     finally:
         await h.coord.stop_run(run_id)
+
+
+async def _interrupted_workspace(tmp_path, *, stopped):
+    """故意不传 work_dir，在现有私有仓留下一条尚未执行的建区意图。"""
+    from workflow_controller.core.workspace.oplog import SagaOplog
+    from workflow_controller.core.workspace.repository import (
+        ROOT_INTEGRATION_REF,
+        WorkspaceRepository,
+    )
+
+    root = tmp_path / "work"
+    root.mkdir()
+    h = BridgeHarness(tmp_path, _prepare_then_hold(root))
+    rid = await h.start()
+    await _wait_for_note(h.driver, ScopeWorkspacePrepared, "未收到工作区回执")
+    if stopped:
+        await h.coord.stop_run(rid)
+    await h.coord.shutdown()
+    repo = WorkspaceRepository(root, rid)
+    head = await repo.resolve_ref(ROOT_INTEGRATION_REF)
+    op = await SagaOplog(repo.tree_dir).begin(
+        client_op_id="pending",
+        op_kind="prepare_scope_workspace",
+        expected_old_head=head,
+        scope_epoch=1,
+        root_epoch=1,
+        metadata={"scope_id": "late", "branch": "scope/late", "parent_scope_id": f"{rid}-root"},
+    )
+    return rid, repo, op
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+async def test_fork_blocks_boot_and_reopen_before_first_decide(tmp_path, stopped):
+    """分叉保留引用、日志和工作区，恢复或显式重开均不可先跑首轮。"""
+    from workflow_controller.core.workspace.oplog import SagaOplog
+    from workflow_controller.core.workspace.recovery import WorkspaceRecoveryError
+    from workflow_controller.core.workspace.repository import ROOT_INTEGRATION_REF, run_git
+
+    rid, repo, op = await _interrupted_workspace(tmp_path, stopped=stopped)
+    marker = repo.workspace_dir_for("node-a") / "local.txt"
+    marker.write_text("keep")
+    head = op.expected_old_head
+    fork = (
+        (
+            await run_git(
+                ["commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "unrelated"],
+                git_dir=repo.repo_dir,
+            )
+        )
+        .decode()
+        .strip()
+    )
+    await run_git(["update-ref", ROOT_INTEGRATION_REF, fork], git_dir=repo.repo_dir)
+    decisions = []
+    reopened = BridgeHarness(tmp_path, lambda driver: decisions.append(driver) or [])
+    try:
+        if stopped:
+            with pytest.raises(WorkspaceRecoveryError, match="分叉"):
+                await reopened.coord.restart_run(rid)
+        else:
+            await reopened.coord.recover_at_boot()
+            with pytest.raises(ValueError, match="工作区"):
+                await reopened.coord.resume_run(rid)
+        assert reopened.coord.get_runtime(rid) is None
+        assert decisions == []
+        assert await repo.resolve_ref(ROOT_INTEGRATION_REF) == fork
+        assert await SagaOplog(repo.tree_dir).pending_operations() == [op]
+        assert marker.read_text() == "keep"
+    finally:
+        await reopened.coord.shutdown()
+
+
+async def test_recovery_cancellation_and_concurrent_retry(tmp_path, monkeypatch):
+    """中断核对关闭未发布的树；并发重试只登记一个运行时且首轮看到已核对的账。"""
+    from workflow_controller.core.workspace import tree_runtime
+    from workflow_controller.core.workspace.oplog import OperationPhase, SagaOplog
+
+    rid, repo, op = await _interrupted_workspace(tmp_path, stopped=False)
+    started = asyncio.Event()
+    closed = []
+    close = tree_runtime.WorkspaceTreeRuntime.close
+    decisions = []
+
+    async def block(**kwargs):
+        """核对尚未完成，模拟暂停在 I/O 边界。"""
+        started.set()
+        await asyncio.Event().wait()
+
+    def record_close(tree):
+        """记录实际关闭的树。"""
+        close(tree)
+        closed.append(tree)
+
+    def decide(driver):
+        """首轮只观察，不请求任何工作区动作。"""
+        decisions.append(driver)
+        return []
+
+    reopened = BridgeHarness(tmp_path, decide)
+    coord = reopened.coord
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(tree_runtime, "rebuild_workspace_tree", block)
+            patch.setattr(tree_runtime.WorkspaceTreeRuntime, "close", record_close)
+            recovering = asyncio.create_task(coord.recover_at_boot())
+            await asyncio.wait_for(started.wait(), 5)
+            assert coord.get_runtime(rid) is None and decisions == []
+            recovering.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await recovering
+            assert len(closed) == 1
+        assert await SagaOplog(repo.tree_dir).pending_operations() == [op]
+        await asyncio.gather(coord.recover_at_boot(), coord.recover_at_boot())
+        assert (
+            await SagaOplog(repo.tree_dir).get(op.client_op_id)
+        ).phase is OperationPhase.ABANDONED
+        async with asyncio.timeout(5):
+            while not decisions:
+                await asyncio.sleep(0.01)
+        assert decisions == [reopened.driver]
+        assert coord.get_runtime(rid) is not None
+    finally:
+        await coord.shutdown()

@@ -27,6 +27,7 @@ __all__ = [
     "load_tree_config",
     "load_tree_config_from_dir",
     "persist_tree_config",
+    "recovery_tree_config",
     "tree_manifest_of",
 ]
 
@@ -50,7 +51,7 @@ from workflow_controller.core.workspace.manifest import (
     DEFAULT_WRITER_LOCAL_PATHSPECS,
     WorkspaceManifest,
 )
-from workflow_controller.core.workspace.oplog import SagaOplog
+from workflow_controller.core.workspace.oplog import OPLOG_FILENAME, SagaOplog
 from workflow_controller.core.workspace.recovery import (
     WorkspaceRecoveryError,
     rebuild_workspace_tree,
@@ -58,6 +59,7 @@ from workflow_controller.core.workspace.recovery import (
 from workflow_controller.core.workspace.repository import WorkspaceRepository
 from workflow_controller.core.workspace.scope_ledger import ScopeLedgerStore
 from workflow_controller.core.workspace.scope_tree import (
+    ScopeKind,
     ScopeRecord,
     ScopeTree,
 )
@@ -65,6 +67,10 @@ from workflow_controller.plugin.workspace import RebuildScriptDecl, WorkspaceTre
 
 if TYPE_CHECKING:
     from workflow_controller.core.checkpoints import CheckpointStore
+    from workflow_controller.core.workspace.actions import (
+        PrepareScopeWorkspace,
+        ScopeWorkspacePrepared,
+    )
     from workflow_controller.core.workspace.manager import BackgroundDrainHook
 
 logger = logging.getLogger(__name__)
@@ -133,6 +139,34 @@ def load_tree_config(work_dir: str | None, tree_id: str) -> WorkspaceTreeConfig 
     return load_tree_config_from_dir(tree_dir)
 
 
+async def recovery_tree_config(
+    db_path: Path, tree_id: str, work_dir: str | None
+) -> WorkspaceTreeConfig | None:
+    """用根作用域定位已建树，防止未传 work_dir 或树损坏时绕过操作账。"""
+    ledger = ScopeLedgerStore(db_path, root_scope_id=f"{tree_id}-root")
+    try:
+        rows = await ledger.list_for_tree()
+    finally:
+        ledger.close()
+    if rows:
+        root = next((row for row in rows if row.scope_kind is ScopeKind.ROOT), None)
+        if not root or root.scope_id != ledger.root_scope_id or not root.workspace_ref:
+            raise WorkspaceRecoveryError(f"工作区根记录缺失或不完整：{tree_id}")
+        work_dir = root.workspace_ref
+    if not work_dir:
+        return None
+    root_dir = Path(work_dir).expanduser().resolve()
+    tree_dir = root_dir / ".workflow-controller" / "scopes" / tree_id
+    if not rows and not tree_dir.exists():
+        return None
+    config = load_tree_config_from_dir(tree_dir)
+    if config is None or Path(config.root_dir).expanduser().resolve() != root_dir:
+        raise WorkspaceRecoveryError(f"工作区配置缺失或根目录不符：{tree_dir}")
+    if len(rows) > 1 and not (tree_dir / OPLOG_FILENAME).is_file():
+        raise WorkspaceRecoveryError(f"已有子作用域但操作日志缺失：{tree_dir}")
+    return config
+
+
 def tree_manifest_of(config: WorkspaceTreeConfig) -> WorkspaceManifest:
     """树配置 → 路径策略清单（空自建桶取内核默认）。"""
     return WorkspaceManifest(
@@ -196,7 +230,7 @@ class WorkspaceTreeRuntime:
         self.checkpoints.close()
         self.ledger.close()
 
-    async def initialize(self) -> None:
+    async def initialize(self, *, existing_only: bool = False) -> None:
         """建立根作用域并持久化树配置；私有仓已存在时先核对配置一致再深度恢复。
 
         git 版本探测先于任何落盘：旧 git 不得留下半建成的树。
@@ -224,12 +258,47 @@ class WorkspaceTreeRuntime:
                 ledger=self.ledger,
             )
             return
+        if existing_only:
+            raise WorkspaceRecoveryError(f"已登记的私有仓缺失：{self.repository.repo_dir}")
         persist_tree_config(self.repository.tree_dir, self._config)
         # 全新建树前清掉同根的残留记录行（上一棵树回收后留在表里的）；
         # 检查点行同删：其代次随新树从头起算，旧代行会跨代污染查询面
         await self.checkpoints.delete_for_tree(self.root_scope_id)
         await self.ledger.delete_for_tree()
         await self.manager.initialize_root(scope_id=self.root_scope_id)
+
+    async def prepare(
+        self, request: PrepareScopeWorkspace, orchestration_ref: str
+    ) -> ScopeWorkspacePrepared:
+        """工作区及检查点均落账后才允许协调者确认建区。"""
+        prepared = await self.manager.prepare_scope_workspace(request)
+        scope = await self.manager.get_scope(prepared.scope_id)
+        if scope is None:
+            raise RuntimeError(f"建区后作用域记录缺行：{prepared.scope_id}")
+        await self.record_lifecycle_checkpoint(
+            scope=scope,
+            trigger=CheckpointTrigger.SCOPE_START,
+            workspace_commit=prepared.base_commit,
+            integration_commit=prepared.integration_base_commit,
+            orchestration_state_ref=orchestration_ref,
+            claims=request.spec.claims,
+        )
+        return prepared
+
+    async def commit_terminal(self, scope_id: str, orchestration_ref: str) -> tuple[str, str]:
+        """提交终态并记录当时的集成头，返回提交号与检查点标识。"""
+        commit, _branch = await self.manager.commit_scope_terminal(scope_id)
+        scope = await self.manager.get_scope(scope_id)
+        if scope is None:
+            raise RuntimeError(f"终态提交后作用域记录缺行：{scope_id}")
+        checkpoint_id = await self.record_lifecycle_checkpoint(
+            scope=scope,
+            trigger=CheckpointTrigger.TERMINAL,
+            workspace_commit=commit,
+            integration_commit=await self.manager.current_integration_head(),
+            orchestration_state_ref=orchestration_ref,
+        )
+        return commit, checkpoint_id
 
     async def record_lifecycle_checkpoint(
         self,

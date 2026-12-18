@@ -175,6 +175,15 @@ class ScopeTree:
         """根作用域标识；未建根为 None。"""
         return self._root_scope_id
 
+    def is_discarded_workspace(self, cwd: str) -> bool:
+        """按物理工作区匹配已废弃的成员，避免把同属主的新代次一并排除。"""
+        return any(
+            record.state is ScopeState.DISCARDED
+            and record.workspace_ref is not None
+            and record.workspace_ref.rpartition("|")[0] == cwd
+            for record in self._scopes.values()
+        )
+
     async def create_root_scope(
         self,
         *,

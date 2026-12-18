@@ -96,7 +96,10 @@ from workflow_controller.core.workspace.claims import (
     ClaimRejectedError,
 )
 from workflow_controller.core.workspace.manager import RetractTarget, ScopeQuiesceFailedError
-from workflow_controller.core.workspace.tree_runtime import WorkspaceTreeRuntime, load_tree_config
+from workflow_controller.core.workspace.tree_runtime import (
+    WorkspaceTreeRuntime,
+    recovery_tree_config,
+)
 from workflow_controller.plugin.run_driver import (
     START_LIKE_ACTIONS,
     AllSessionsTerminal,
@@ -225,6 +228,10 @@ class _GroupControlEngine:
             return run  # 终态重复控制 = no-op
         status, reason = next_pause_gear("resume_run", run.status, run.pause_reason)
         rt = coord.get_runtime(run_id)
+        if rt is None and run.kind == RunKind.WORKFLOW:
+            # 恢复错误由逐 Run 对账隔离，不能经组恢复绕过未通过的工作区核对。
+            await coord.check_workspace_resume(run)
+            rt = coord.get_runtime(run_id)
         await coord.apply_pause_state(run_id, rt, status, reason)
         for row in await coord.list_run_session_rows(run_id):
             if row.paused_by != "run":
@@ -470,7 +477,7 @@ class _RecoveryService:
         host: RunHost,
         factories: Mapping[str, RunDriverFactory],
         guarded_call: Callable[..., Awaitable[RunDriver]],
-        spawner: Callable[..., None],
+        spawner: Callable[[RunRecord, RunDriver, Iterable[str]], Awaitable[None]],
         state_reconciler: Callable[[RunRecord], Awaitable[None]],
     ) -> None:
         self._coord = coordinator
@@ -524,7 +531,7 @@ class _RecoveryService:
             if "restore" not in disabled:
                 await self._state_reconciler(run)
             return
-        if "restore" in disabled:
+        if "restore" in disabled or self._coord.get_runtime(run.run_id) is not None:
             return
         factory = self._factories.get(run.format)
         if factory is None:
@@ -543,13 +550,7 @@ class _RecoveryService:
             await self._fail(run, f"unrecoverable: {e}")
             return
         if "resume" not in disabled:
-            self._spawner(
-                run.run_id,
-                run.format,
-                driver,
-                max_parallel=run.max_parallel,
-                session_ids=[m.session_id for m in sessions],
-            )
+            await self._spawner(run, driver, [m.session_id for m in sessions])
             logger.info("boot 恢复 run %s（status=%s）", run.run_id, run.status)
 
     async def _fail(self, run: RunRecord, reason: str) -> None:
@@ -604,13 +605,14 @@ class RunCoordinator:
         self._group_control = _GroupControlEngine(self)
         self._admission = _AdmissionGate(self)
         self._terminal = _TerminalSequencer(self, self._host)
+        self._recovery_lock = asyncio.Lock()
         self._recovery = _RecoveryService(
             self,
             run_store,
             self._host,
             self._driver_factories,
             self._guarded_factory_call,
-            self._spawn,
+            self._spawn_restored,
             self._reconcile_recovered_run_state,
         )
         self._build_export_service = lambda: _rc_helpers.build_export_service(
@@ -755,13 +757,13 @@ class RunCoordinator:
         self._run_kinds.pop(run_id, None)
         if reopened.kind == RunKind.WORKFLOW:
             driver = await self._restore_workflow_run(reopened)
-            self._spawn(
-                run_id,
-                reopened.format,
-                driver,
-                max_parallel=reopened.max_parallel,
-                session_ids=[m.session_id for m in await self._run_store.list_run_sessions(run_id)],
-            )
+            try:
+                await self._spawn_restored(
+                    reopened, driver, await self.list_run_session_ids(run_id)
+                )
+            except Exception as exc:
+                await self._run_store.finish(run_id, RunStatus.FAILED, error=str(exc))
+                raise
             return await self.get_run(run_id)
         await self._close_container_if_idle(run_id)  # 重开即重估：全终态随即收尾
         return await self.get_run(run_id)
@@ -885,7 +887,7 @@ class RunCoordinator:
             session_id,
             in_runtimes=run_id in self._runtimes,
             stop_marked=run_id in self._stop_marked,
-            is_resumable=self._host.is_resumable,
+            is_resumable=self.session_is_resumable,
         )
         await self._host.resume_session(session_id)
         await self._run_store.set_session_paused_by(run_id, session_id, None)
@@ -933,7 +935,7 @@ class RunCoordinator:
             and run_id in self._runtimes
             and run_id not in self._stop_marked
         )
-        if can_resume and self._host.is_resumable(session_id):
+        if can_resume and self.session_is_resumable(session_id):
             try:
                 await self.resume_run_session(run_id, session_id)
             except (MemberResumeDeniedError, ValueError, RunNotFoundError, SessionNotInRunError):
@@ -978,8 +980,9 @@ class RunCoordinator:
 
     async def recover_at_boot(self, *, skip: Collection[str] = ()) -> None:
         """boot 恢复对账入口（skip 按步名单跳过，启动路径排障用）。"""
-        await self._discard_restored_terminal_sessions()
-        await self._recovery.recover_at_boot(skip=skip)
+        async with self._recovery_lock:
+            await self._discard_restored_terminal_sessions()
+            await self._recovery.recover_at_boot(skip=skip)
 
     # ── 驱动通道 ────────────────────────────────────────────────
 
@@ -1006,9 +1009,28 @@ class RunCoordinator:
         """通知入队并唤醒对应 run 任务。"""
         self._notify(run_id, notification)
 
+    async def check_workspace_resume(self, run: RunRecord) -> None:
+        """无运行时时，组恢复不得绕过已有树的启动核对。"""
+        config = await recovery_tree_config(self._run_store.db_path, run.run_id, run.work_dir)
+        if config is not None and run.run_id not in self._runtimes:
+            raise ValueError(f"run {run.run_id} 工作区尚未恢复")
+
+    def _discarded_member(self, session_id: str) -> bool:
+        """暂停断点可复用还要求本代工作区没有被回滚废弃。"""
+        if not self._workspace_trees:
+            return False
+        affiliation = self._affiliation.resolve(session_id)
+        if affiliation is None:
+            return False
+        tree = self._workspace_trees.get(affiliation.run_id)
+        if tree is None:
+            return False
+        cwd = self._host.session_work_dir(session_id)
+        return bool(cwd and tree.scope_tree.is_discarded_workspace(cwd))
+
     def session_is_resumable(self, session_id: str) -> bool:
         """成员是否可恢复。"""
-        return self._host.is_resumable(session_id)
+        return self._host.is_resumable(session_id) and not self._discarded_member(session_id)
 
     def session_is_pausable(self, session_id: str) -> bool:
         """成员是否可挂起。"""
@@ -1016,7 +1038,11 @@ class RunCoordinator:
 
     def session_is_terminal(self, session_id: str) -> bool:
         """成员是否已终态。"""
-        return self._host.is_terminal(session_id)
+        return self._host.is_terminal(session_id) or (
+            bool(self._workspace_trees)
+            and self._host.is_resumable(session_id)
+            and self._discarded_member(session_id)
+        )
 
     def get_session_facts(self, session_id: str) -> SessionFacts | None:
         """成员运行事实（不在池返回 None）。"""
@@ -1198,6 +1224,8 @@ class RunCoordinator:
         if not await self._run_store.has_runs_table():
             return
         for run in await self._run_store.list_runs():
+            if run.run_id in self._runtimes:
+                continue
             factory = self._driver_factories.get(run.format)
             if not getattr(factory, "discard_terminal_sessions_at_boot", False):
                 continue
@@ -1256,6 +1284,29 @@ class RunCoordinator:
             persist_driver_state=self._host.persist_driver_state,
         )
 
+    async def _spawn_restored(
+        self, run: RunRecord, driver: RunDriver, session_ids: Iterable[str]
+    ) -> None:
+        """恢复与重开共用：操作账核对前不登记运行时，不发首轮或暂停维护。"""
+        config = await recovery_tree_config(self._run_store.db_path, run.run_id, run.work_dir)
+        tree = None
+        if config is not None:
+            tree = await self._open_workspace_tree(run.run_id, config, existing_only=True)
+        try:
+            self._spawn(
+                run.run_id,
+                run.format,
+                driver,
+                max_parallel=run.max_parallel,
+                session_ids=session_ids,
+            )
+            if tree is not None and run.run_id in self._runtimes:
+                self._workspace_trees[run.run_id] = tree
+                tree = None
+        finally:
+            if tree is not None:
+                tree.close()
+
     def _spawn(
         self,
         run_id: str,
@@ -1302,9 +1353,9 @@ class RunCoordinator:
             self._tasks.pop(run_id, None)
             # 旧任务迟到回调不得清掉同一 run 新任务的停止受理标记。
             self._stop_marked.discard(run_id)
-        tree = self._workspace_trees.pop(run_id, None)
-        if tree is not None:
-            tree.close()  # 释放记录连接（磁盘产物留给 GC）
+            tree = self._workspace_trees.pop(run_id, None)
+            if tree is not None:
+                tree.close()  # 旧任务迟到退出时不得关闭新运行时的树
         if not task.cancelled() and task.exception() is not None:
             logger.error("run %s 任务异常结束", run_id, exc_info=task.exception())
 
@@ -1406,7 +1457,7 @@ class RunCoordinator:
         no_members_before_first_round = not rt.session_ids and rt.rounds < 1
         if has_in_flight_or_deferred or no_members_before_first_round:
             return False
-        return all(self._host.is_terminal(sid) for sid in rt.session_ids)
+        return all(self.session_is_terminal(sid) for sid in rt.session_ids)
 
     def _should_defer(self, rt: RunRuntime, action: RunAction, *, terminal: bool) -> bool:
         """派发点冻结与准入门：终态轮冻 Start 类；暂停窗冻 Start 类与进程；容量不足挂起。"""
@@ -1702,6 +1753,23 @@ class RunCoordinator:
         # 恢复落账确认：协调器侧无文件态动作，紧随的建区回执即确认
         return isinstance(action, RestoreCommitted)
 
+    async def _open_workspace_tree(
+        self, run_id: str, config: WorkspaceTreeConfig, *, existing_only: bool
+    ) -> WorkspaceTreeRuntime:
+        """只交付完成初始化的树，失败或取消时释放尚未登记的连接。"""
+        tree = WorkspaceTreeRuntime(
+            config,
+            run_id,
+            CheckpointStore(self._run_store.db_path),
+            drain_background_writers=self._workspace_drain_hook,
+        )
+        try:
+            await tree.initialize(existing_only=existing_only)
+        except BaseException:
+            tree.close()
+            raise
+        return tree
+
     async def _ensure_workspace_tree(
         self, rt: RunRuntime, config: WorkspaceTreeConfig | None = None
     ) -> WorkspaceTreeRuntime | None:
@@ -1719,28 +1787,21 @@ class RunCoordinator:
             tree = self._workspace_trees.get(rt.run_id)
             if tree is not None:
                 return tree
+            existing_only = config is None
             if config is None:
-                config = await self._persisted_tree_config(rt.run_id)
+                run = await self._run_store.get(rt.run_id)
+                config = await recovery_tree_config(
+                    self._run_store.db_path, rt.run_id, run.work_dir
+                )
                 if config is None:
                     return None
-            tree = WorkspaceTreeRuntime(
-                config,
-                rt.run_id,
-                CheckpointStore(self._run_store.db_path),
-                drain_background_writers=self._workspace_drain_hook,
-            )
-            await tree.initialize()
+            tree = await self._open_workspace_tree(rt.run_id, config, existing_only=existing_only)
             if self._runtimes.get(rt.run_id) is not rt:
                 # 建树期间运行时已被替换或退出（查询面触发时可能）：树无人清理，不登记
                 tree.close()
                 return None
             self._workspace_trees[rt.run_id] = tree
             return tree
-
-    async def _persisted_tree_config(self, run_id: str) -> WorkspaceTreeConfig | None:
-        """读回 run 盘上持久化的树配置；未开启工作区隔离的 run 返回 None。"""
-        run = await self._run_store.get(run_id)
-        return load_tree_config(run.work_dir, run_id)
 
     async def _ensure_workspace_tree_if_running(self, run_id: str) -> WorkspaceTreeRuntime | None:
         """run 任务之外的取树入口（作用域查询）。
@@ -1797,7 +1858,7 @@ class RunCoordinator:
         parent_scope_id = (
             tree.root_scope_id if action.parent_scope_id is None else action.parent_scope_id
         )
-        prepared = await tree.manager.prepare_scope_workspace(
+        return await tree.prepare(
             CorePrepareScopeWorkspace(
                 parent_scope_id=parent_scope_id,
                 scope_key=action.scope_key,
@@ -1805,20 +1866,9 @@ class RunCoordinator:
                     scope_kind=scope_kind, owner_ref=action.owner_ref, claims=claims
                 ),
                 client_op_id=action.client_op_id,
-            )
+            ),
+            orchestration_ref,
         )
-        scope = await tree.manager.get_scope(prepared.scope_id)
-        if scope is None:
-            raise RuntimeError(f"建区后作用域记录缺行：{prepared.scope_id}")
-        await tree.record_lifecycle_checkpoint(
-            scope=scope,
-            trigger=CheckpointTrigger.SCOPE_START,
-            workspace_commit=prepared.base_commit,
-            integration_commit=prepared.integration_base_commit,
-            orchestration_state_ref=orchestration_ref,
-            claims=claims,
-        )
-        return prepared
 
     async def _reply_workspace_failure(
         self,
@@ -1876,18 +1926,7 @@ class RunCoordinator:
             return
         try:
             orchestration_ref = await self._persist_orchestration_ref(rt)
-            commit, _branch = await tree.manager.commit_scope_terminal(action.scope_id)
-            scope = await tree.manager.get_scope(action.scope_id)
-            if scope is None:
-                raise RuntimeError(f"终态提交后作用域记录缺行：{action.scope_id}")
-            integration_head = await tree.manager.current_integration_head()
-            checkpoint_id = await tree.record_lifecycle_checkpoint(
-                scope=scope,
-                trigger=CheckpointTrigger.TERMINAL,
-                workspace_commit=commit,
-                integration_commit=integration_head,
-                orchestration_state_ref=orchestration_ref,
-            )
+            commit, checkpoint_id = await tree.commit_terminal(action.scope_id, orchestration_ref)
         except Exception as e:
             await self._reply_workspace_failure(rt, action, error=e)
             return
