@@ -1144,6 +1144,8 @@ class TestRestart:
                 config_overrides={
                     "run_id": "other-run",
                     "role": "rogue",
+                    "workspace_attempt": ("foreign", 1),
+                    "_workspace_attempt": ("other", 2),
                     "criteria": {"task_goal": "g2"},
                 },
             ),
@@ -1153,7 +1155,26 @@ class TestRestart:
         assert applied["criteria"] == {"task_goal": "g2"}  # 普通载荷不静默丢弃
         # run_id/role 不入部分更新：session 沿用 Start 侧注入值
         assert "run_id" not in applied and "role" not in applied
+        assert "_workspace_attempt" not in applied and applied.get("workspace_attempt") is None
         await h.coord.stop_run(run_id)
+
+    async def test_fresh_restart_binds_the_actual_new_directory(self, tmp_path):
+        """换目录重启须由宿主按最终目录核实代次，不采信驱动声明。"""
+        h, rid, sid = await _paused_restart_env(tmp_path)
+        host = h.coord._host
+        host._workspace_attempt = lambda run, cwd: (
+            ("new", 3) if (run, cwd) == (rid, "/moved") else None
+        )
+        spec = SessionSpec(
+            name="n-slow",
+            prompt="retry",
+            cwd="/previous",
+            config_overrides={"cwd": "/moved", "workspace_attempt": ("fake", 1)},
+        )
+        h.restart_member_fresh(rid, sid, spec)
+        await h.eventually(lambda: h.so.restarted == [sid])
+        assert h.so.overridden[0][1]["workspace_attempt"] == ("new", 3)
+        await h.coord.stop_run(rid)
 
     async def test_restart_session_loop_injects_unattended_default(self, tmp_path):
         """restart 局部更新的 loop 载荷同款注入：question_detect=None 填 False。"""
@@ -1318,3 +1339,32 @@ class TestWorkflowSessionRedirect:
         await api.pause(solo.id)  # 隐式 run 成员零改动直通
         assert h.so.paused == [solo.id]
         assert implicit_run
+
+
+async def test_two_members_keep_individual_pause_across_group_controls(tmp_path):
+    """组恢复只拉起因组暂停而挂起的成员，定向回执与终态清扫各一次。"""
+    driver = RecordingDriver([StartSession(_spec(name)) for name in ("a-slow", "b-slow")])
+    h = GroupHarness(tmp_path, FakeFactory("fake@1", driver))
+    run_id = await h.start(max_parallel=2)
+    await h.eventually(lambda: len(driver.activated) == 2)
+    a, b = (h.session_by_name(name).id for name in ("a-slow", "b-slow"))
+    await h.coord.pause_run_session(run_id, a)
+    await h.coord.pause_run(run_id)
+    assert {m.session_id: m.paused_by for m in await h.store.list_run_sessions(run_id)} == {
+        a: "user",
+        b: "run",
+    }
+    await h.coord.resume_run(run_id)
+    assert h.so.resumed == [b]
+    assert await h.coord.send_run_session(run_id, a, "continue")
+    await h.eventually(lambda: len(driver.session_controls) == 3)
+    await h.coord.stop_run(run_id)
+    assert h.so.injected == [(a, "continue")]
+    assert h.so.resumed == [b, a]
+    assert sorted(h.so.stopped) == sorted([a, b])
+    assert [(m.session_id, m.operation) for m in driver.session_controls] == [
+        (a, "pause"),
+        (a, "inject"),
+        (a, "resume"),
+    ]
+    assert [control.kind for control in driver.controls] == ["paused", "resumed", "stopped"]

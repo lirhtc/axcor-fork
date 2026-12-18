@@ -44,10 +44,11 @@ from workflow_controller.plugin.run_driver import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
-    from workflow_controller.core.orchestrator import Orchestrator
+    from workflow_controller.core.orchestrator import Orchestrator, SessionFacts
     from workflow_controller.core.runs import RunStore
     from workflow_controller.core.session_run_affiliation import SessionRunAffiliationService
     from workflow_controller.event.event_bus import EventBus
+    from workflow_controller.session.events import Event
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +63,7 @@ _RESERVED_OVERRIDES = frozenset(
     {"reviewer", "reviewer_profile"}
 )  # reviewer 面不进 config_overrides 透传（显式拒绝）
 _HOST_INJECTED_CONFIG = frozenset(
-    {"run_id", "role"}
+    {"run_id", "role", "workspace_attempt", "_workspace_attempt"}
 )  # 宿主注入字段：Start 侧组装后回填，Restart 侧部分更新前剔除
 
 
@@ -87,7 +88,12 @@ class RunHost:
         notifier: Callable[[str, RunNotification], None],
         run_root: Callable[[str], Path],
         bus: EventBus,
+        *,
+        workspace_attempt: Callable[[str, str], tuple[str, int] | None] | None = None,
+        discarded_member: Callable[[str], bool] | None = None,
     ) -> None:
+        self._workspace_attempt = workspace_attempt
+        self._discarded_member = discarded_member
         self._orch = orchestrator
         self._run_store = run_store
         self._affiliation = affiliation
@@ -192,6 +198,77 @@ class RunHost:
             return {"exists": True, "error": f"字段 {field_name} 非标量"}
         return {"exists": True, "value": raw if isinstance(raw, str) else json.dumps(raw)}
 
+    def loaded_session_ids(self) -> list[str]:
+        """启动核对只暴露会话标识，不交出会话对象。"""
+        return [session.id for session in self._orch.pool.list_sessions()]
+
+    async def ensure_session_loaded(self, session_id: str) -> bool:
+        """发送前按需从持久记录恢复，避免在事件循环同步读库。"""
+        return self._orch.pool.get(session_id) is not None or await asyncio.to_thread(
+            self._orch.restore_session_from_store, session_id
+        )
+
+    async def latest_session_outcome(self, session_id: str) -> Event | None:
+        """读取最近一次成员结局，由协调者决定如何回投。"""
+        return await asyncio.to_thread(
+            self._orch.event_router.get_latest_session_outcome_sync, session_id
+        )
+
+    async def ensure_reviewer_snapshot(self, session_id: str) -> None:
+        """启动时按持久化配置补建成员评审快照。"""
+        await self._orch.ensure_reviewer_snapshot(session_id)
+
+    def discard_deleted_session(self, session_id: str) -> None:
+        """删除事务成功后移除内存中的成员。"""
+        self._orch.discard_deleted_session(session_id)
+
+    def discard_terminal_session(self, session_id: str) -> None:
+        """按驱动策略释放已结束成员的内存副本。"""
+        self._orch.discard_terminal_session(session_id)
+
+    def member_workspace(self, session_id: str) -> tuple[str, tuple[str, int] | None] | None:
+        """提供成员目录和出生代次，兼容没有代次信息的历史会话。"""
+        session = self._orch.pool.get(session_id)
+        if session is None:
+            return None
+        return session.config.cwd, getattr(session.config, "workspace_attempt", None)
+
+    def get_session_facts(self, session_id: str) -> SessionFacts | None:
+        """读取成员状态快照。"""
+        return self._orch.get_session_facts(session_id)
+
+    def is_pausable(self, session_id: str) -> bool:
+        """成员是否仍在执行。"""
+        return self._orch.is_pausable(session_id)
+
+    def is_resumable(self, session_id: str) -> bool:
+        """成员是否处于可续跑的断点。"""
+        return self._orch.is_resumable(session_id)
+
+    def is_terminal(self, session_id: str) -> bool:
+        """成员是否已终结。"""
+        return self._orch.is_terminal(session_id)
+
+    def is_restarting(self, session_id: str) -> bool:
+        """成员是否在重启的短暂停止窗口。"""
+        return self._orch.is_restarting(session_id)
+
+    async def pause_session(self, session_id: str) -> None:
+        """按原组控语义等待暂停，忽略排空返回值。"""
+        await self._orch.pause_session(session_id)
+
+    async def resume_session(self, session_id: str) -> None:
+        """恢复单个成员。"""
+        await self._orch.resume_session(session_id)
+
+    async def stop_session(self, session_id: str) -> None:
+        """停止并排空单个成员。"""
+        await self._orch.stop_session(session_id)
+
+    async def inject_session_prompt(self, session_id: str, prompt: str) -> None:
+        """经原写入口投递一次并留痕。"""
+        await self._orch.inject_prompt(session_id, prompt)
+
     def start_run_session(
         self, run_id: str, spec: SessionSpec, role: str, context: str | None
     ) -> None:
@@ -237,13 +314,13 @@ class RunHost:
                 done = False
             if not done:
                 with contextlib.suppress(Exception):
-                    await self._orch.stop_session(sid)
+                    await self.stop_session(sid)
 
     async def discard_run_session(self, run_id: str, session_id: str) -> None:
         """节点收尾后释放已结束成员的内存副本，保留持久行和归属。"""
         if not await self._run_store.session_in_run(run_id, session_id):
             return
-        self._orch.discard_terminal_session(session_id)
+        self.discard_terminal_session(session_id)
 
     def start_process(
         self,
@@ -406,16 +483,18 @@ class RunHost:
         try:
             if (
                 policy is RestartPolicy.RESUME_IF_PAUSED
-                and self._orch.get_session_facts(session_id) is None
+                and self.get_session_facts(session_id) is None
             ):
                 # 池缺席分支的恢复读走线程池：同步 SQLite 读不上事件循环
                 await asyncio.to_thread(
                     self._orch.restore_session_from_store,
                     session_id,
                 )
-                if not self._orch.is_resumable(session_id):
+                if not self.is_resumable(session_id):
                     raise ValueError(f"session {session_id} 无可续的持久记录")
-            await self._apply_restart_policy(session_id, policy, spec_override)
+            if self._discarded_member and self._discarded_member(session_id):
+                raise ValueError(f"session {session_id} 的工作区已废弃")
+            await self._apply_restart_policy(run_id, session_id, policy, spec_override)
             if context_override is not None:
                 # 同 Start 路口径：行 + 缓存同写（RestartSession 的换代 context）
                 await self._affiliation.set_context(session_id, context_override)
@@ -437,6 +516,7 @@ class RunHost:
 
     async def _apply_restart_policy(
         self,
+        run_id: str,
         session_id: str,
         policy: RestartPolicy,
         spec_override: SessionSpec | None,
@@ -445,7 +525,7 @@ class RunHost:
         if policy is RestartPolicy.CONTINUE:
             prompt = spec_override.prompt if spec_override is not None else None
             await self._orch.continue_session(session_id, prompt)
-        elif policy is RestartPolicy.RESUME_IF_PAUSED and self._orch.is_resumable(session_id):
+        elif policy is RestartPolicy.RESUME_IF_PAUSED and self.is_resumable(session_id):
             if spec_override is not None:
                 model_fields = {"model", "provider_index", "model_pinned"}
                 model_overrides = {
@@ -453,20 +533,22 @@ class RunHost:
                 }
                 if model_overrides:
                     await self._orch.apply_session_overrides(session_id, model_overrides)
-            await self._orch.resume_session(session_id)
+            await self.resume_session(session_id)
         else:
             if spec_override is not None:
                 # 字段派生归 SessionSpec；宿主注入键剔除是挂靠缝保护
                 # （session.config.run_id 越权改写会污染归属判定），沿用 Start 侧注入值；
                 # loop payload 同样注入无人值守默认
-                await self._orch.apply_session_overrides(
-                    session_id,
-                    {
-                        k: RunHost._unattended_loop(v) if k == "loop" else v
-                        for k, v in spec_override.refresh_overrides().items()
-                        if k not in _HOST_INJECTED_CONFIG
-                    },
-                )
+                overrides = {
+                    k: RunHost._unattended_loop(v) if k == "loop" else v
+                    for k, v in spec_override.refresh_overrides().items()
+                    if k not in _HOST_INJECTED_CONFIG
+                }
+                if self._workspace_attempt is not None:
+                    overrides["workspace_attempt"] = self._workspace_attempt(
+                        run_id, overrides["cwd"]
+                    )
+                await self._orch.apply_session_overrides(session_id, overrides)
             await self._orch.restart_session(session_id)
 
     def _build_config(self, run_id: str, spec: SessionSpec, role: str) -> SessionConfig:
@@ -490,7 +572,10 @@ class RunHost:
             run_id=run_id,
             role=role,
         )
-        return SessionConfig(**fields)
+        config = SessionConfig(**fields)
+        if self._workspace_attempt is not None:
+            config.workspace_attempt = self._workspace_attempt(run_id, config.cwd)
+        return config
 
     async def _handle_spawn_failure(
         self,

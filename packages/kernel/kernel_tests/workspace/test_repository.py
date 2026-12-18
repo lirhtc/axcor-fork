@@ -16,10 +16,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 from typing import TYPE_CHECKING
 from urllib.parse import unquote
@@ -352,21 +354,54 @@ async def test_git_output_round_trips_non_utf8_paths(tmp_path: Path) -> None:
         check=True,
     )
 
-    paths = await getattr(repository, "_list_index_paths")(("*",))
+    git = getattr(repository, "_git")
+    paths = await getattr(git, "_list_index_paths")(("*",))
     assert b"caf\xe9.bin" in {os.fsencode(path) for path in paths}
     decoded_path = next(path for path in paths if os.fsencode(path) == raw_path)
 
     # argv 回灌（checkout 物化同源）：按解码后的路径匹配须命中
-    listed = await getattr(repository, "_run_repo_git")(
+    listed = await getattr(git, "_run_repo_git")(
         ["ls-files", "-z", "--", decoded_path], work_tree=root, cwd=root
     )
     assert listed.strip("\0") == decoded_path
 
     # stdin 回灌（剥除路径同源）：force-remove 须按原始字节命中
-    await getattr(repository, "_run_repo_git")(
+    await getattr(git, "_run_repo_git")(
         ["update-index", "-z", "--force-remove", "--stdin"],
         work_tree=root,
         cwd=root,
         stdin_text="\0".join(paths) + "\0",
     )
     assert b"caf\xe9.bin" not in _run_git_bytes(["ls-files", "-z"], repository.repo_dir)
+
+
+async def test_cancel_git_reaps_process_before_return(monkeypatch) -> None:
+    """等待 Git 输出时取消，抛回取消前进程已经退出。"""
+    from workflow_controller.core.workspace import git_adapter
+
+    started = asyncio.Event()
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import time; time.sleep(30)",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    async def start(*args, **kwargs):
+        """用可观测的长进程替换 Git 命令。"""
+        started.set()
+        return proc
+
+    monkeypatch.setattr(git_adapter, "start_git", start)
+    try:
+        task = asyncio.create_task(git_adapter.run_git(["status"]))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert proc.returncode is not None
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()

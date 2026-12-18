@@ -75,8 +75,9 @@ class SwitchBus:
 class FakeAgentSession:
     """假成员 session：出生即 running，放行后落 completed 终态。"""
 
-    def __init__(self, sid: str, gate: asyncio.Event) -> None:
+    def __init__(self, sid: str, gate: asyncio.Event, *, cwd: str = "") -> None:
         self.id = sid
+        self.config = SimpleNamespace(cwd=cwd)
         self.plugin_metadata: dict[str, Any] = {}
         self.state = SimpleNamespace(value="running", name="RUNNING")
         self.stop_reason: str | None = None
@@ -163,7 +164,7 @@ class FakeRunSO:
         gate = asyncio.Event()
         if self._auto_release:
             gate.set()
-        session = FakeAgentSession(sid, gate)
+        session = FakeAgentSession(sid, gate, cwd=cfg.cwd)
         self.sessions[sid] = session
         # 出生调用留档：断言 spec 组装与溯源参数
         self.spawn_calls.append({"cfg": cfg, "plugin_metadata": plugin_metadata})
@@ -183,9 +184,9 @@ class FakeRunSO:
         asyncio.get_running_loop().create_task(self._report_outcome(session))
         return session
 
-    def restore_paused_session(self, sid: str) -> None:
+    def restore_paused_session(self, sid: str, *, cwd: str) -> None:
         """模拟重启后从持久层恢复出的用户暂停成员：留在池内可续跑，放行后落终态。"""
-        session = FakeAgentSession(sid, asyncio.Event())
+        session = FakeAgentSession(sid, asyncio.Event(), cwd=cwd)
         session.pause()
         self.sessions[sid] = session
         asyncio.get_running_loop().create_task(self._report_outcome(session))

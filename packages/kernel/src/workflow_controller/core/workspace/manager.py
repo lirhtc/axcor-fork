@@ -30,8 +30,10 @@ __all__ = [
     "WorkspaceManagerError",
 ]
 
+import asyncio
+import hashlib
 from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -65,7 +67,11 @@ from workflow_controller.core.workspace.oplog import (
     SagaOperation,
     operation_marker,
 )
-from workflow_controller.core.workspace.repository import ROOT_INTEGRATION_REF, ROOT_SEED_REF
+from workflow_controller.core.workspace.repository import (
+    ROOT_INTEGRATION_REF,
+    ROOT_SEED_REF,
+    WorkspaceRepositoryError,
+)
 from workflow_controller.core.workspace.scope_tree import (
     INITIAL_EPOCH,
     AbandonedScope,
@@ -73,6 +79,7 @@ from workflow_controller.core.workspace.scope_tree import (
     ScopeKind,
     ScopeState,
 )
+from workflow_controller.kernel.core.session.runtime import finish_rollback
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
@@ -542,8 +549,15 @@ class WorkspaceManager:
         """父闸门内的建区段：落意图、建工作区、登记记录，随后收尾操作日志。"""
         epoch = existing.scope_epoch if existing is not None else INITIAL_EPOCH
         workspace_scope_key = f"{request.scope_key}-e{epoch}" if epoch > 1 else request.scope_key
+        path = request.workspace_dir or self._repository.workspace_dir_for(workspace_scope_key)
+        branch = self._repository.scope_branch_for(workspace_scope_key)
+        if await self._repository.scope_resources_present(path, branch):
+            raise WorkspaceRepositoryError(f"建区目录或分支已存在：{path}，{branch}")
+        if request.workspace_dir is None and path.resolve() != path:
+            raise WorkspaceRepositoryError(f"托管目录不能经符号链接重定向：{path}")
+        await self._require_vacant(path, branch)
         base, materialize_from, materialize_specs = await self._prepare_base(request, parent)
-        await self._oplog.begin(
+        operation = await self._oplog.begin(
             client_op_id=request.client_op_id,
             op_kind="prepare_scope_workspace",
             expected_old_head=base,
@@ -552,18 +566,34 @@ class WorkspaceManager:
             metadata={
                 "scope_id": request.scope_key,
                 "parent_scope_id": parent.scope_id,
-                "branch": self._repository.scope_branch_for(workspace_scope_key),
+                "branch": branch,
+                "workspace_path": str(path.absolute()),
+                "managed": request.workspace_dir is None,
+                "workspace_epoch": epoch,
+                "previous_workspace_ref": existing.workspace_ref if existing else None,
             },
         )
-        workspace = await self._create_workspace_guarded(
-            workspace_scope_key=workspace_scope_key,
-            base=base,
-            materialize_from=materialize_from,
-            materialize_specs=materialize_specs,
-            client_op_id=request.client_op_id,
-            workspace_dir=request.workspace_dir,
-        )
-        await self._oplog.record_new_head(request.client_op_id, workspace.base_commit)
+        if operation.phase is not OperationPhase.PREPARED:
+            raise WorkspaceManagerError(f"建区意图已生效：{operation.client_op_id}")
+        workspace = None
+        try:
+            workspace = await self._repository.checkout_scope(
+                workspace_scope_key,
+                base_commit=base,
+                materialize_from=materialize_from,
+                materialize_pathspecs=materialize_specs,
+                workspace_dir=path,
+                claim=self._prepare_claim(operation),
+            )
+            written = await self._oplog.record_new_head(request.client_op_id, workspace.base_commit)
+        except asyncio.CancelledError:
+            await finish_rollback(lambda: self.abandon_preparation(operation))
+            raise
+        except Exception:
+            if workspace is None:
+                await self.abandon_preparation(operation)
+            raise
+        await self.complete_preparation(written)
         record = await self._register_prepared_scope(
             request, parent=parent, existing=existing, workspace=workspace, base=base
         )
@@ -1090,44 +1120,114 @@ class WorkspaceManager:
         """作用域的工作区仍在盘则移除（分支保留）；没有工作区引用则跳过。"""
         if record.workspace_ref is None:
             return
-        path, _branch = self._parse_workspace_ref(record.workspace_ref)
-        if path.exists():
+        path, branch = self._parse_workspace_ref(record.workspace_ref)
+        if path.exists() and self._tree.workspace_attempt(str(path)) is None:
+            if not await self._repository.matches_checkout(path, branch):
+                raise WorkspaceManagerError(f"待释放目录的实际分支不符，保留现场：{path}")
             await self._coordinator.release_worktree(path)
 
-    async def _create_workspace_guarded(
-        self,
-        *,
-        workspace_scope_key: str,
-        base: str,
-        materialize_from: str | None,
-        materialize_specs: tuple[str, ...],
-        client_op_id: str,
-        workspace_dir: Path | None = None,
-    ) -> ScopeWorkspace:
-        """建区失败即清理半成品工作区与本次创建的分支并放弃操作意图，异常原样上抛。"""
+    @staticmethod
+    def _prepare_claim(operation: SagaOperation) -> str | None:
+        """锁标记只用于本次托管建区，同号重试用新意图时间区分。"""
+        if operation.metadata.get("managed") is not True:
+            return None
+        identity = (
+            f"{operation.created_at}\0{operation.client_op_id}\0{operation.expected_old_head}"
+        )
+        return "axcor-prepare-" + hashlib.sha256(identity.encode()).hexdigest()
+
+    async def complete_preparation(self, operation: SagaOperation) -> None:
+        """已有新头记录时只结束临时锁，缺失的作用域仍不得推断。"""
+        claim = self._prepare_claim(operation)
+        if claim is None:
+            return
+        key = operation.metadata.get("scope_id")
+        epoch = operation.metadata.get("workspace_epoch")
+        if not isinstance(key, str) or not key or not isinstance(epoch, int) or epoch < 1:
+            raise WorkspaceManagerError(f"建区缺少作用域或代次：{operation.client_op_id}")
+        workspace_key = f"{key}-e{epoch}" if epoch > 1 else key
+        branch = self._repository.scope_branch_for(workspace_key)
+        path = self._repository.workspace_dir_for(workspace_key)
+        if operation.metadata.get("branch") != branch or operation.metadata.get(
+            "workspace_path"
+        ) != str(path):
+            raise WorkspaceManagerError(f"建区分支或目录不符：{operation.client_op_id}")
+        await self._repository.unlock_preparation(workspace_key, claim)
+
+    async def _require_vacant(self, path: Path, branch: str) -> None:
+        """目录消失不能覆盖现有作用域仍占用路径或分支的事实。"""
+        target = path.resolve()
+        for scope in await self._tree.list_all_scopes():
+            if (
+                scope.state in (ScopeState.DISCARDED, ScopeState.RELEASED)
+                or not scope.workspace_ref
+            ):
+                continue
+            if scope.scope_kind is ScopeKind.ROOT:
+                location, current = Path(scope.workspace_ref), ""
+            else:
+                location, current = self._parse_workspace_ref(scope.workspace_ref)
+            if current == branch or location.resolve() == target:
+                raise WorkspaceManagerError(f"建区位置仍被作用域 {scope.scope_id} 占用：{path}")
+
+    async def abandon_preparation(self, operation: SagaOperation) -> None:
+        """取消和启动恢复共用同一核对，回收成功或确无资源才放弃意图。"""
+        if (
+            operation.phase is not OperationPhase.PREPARED
+            or await self._oplog.get(operation.client_op_id) != operation
+        ):
+            raise WorkspaceManagerError(f"建区意图已变更：{operation.client_op_id}")
+        data = operation.metadata
+        key = str(data.get("scope_id") or "")
+        previous = await self._tree.get_scope(key)
+        epoch = previous.scope_epoch if previous else INITIAL_EPOCH
+        if not key or (previous and previous.state is not ScopeState.DISCARDED):
+            raise WorkspaceManagerError(f"建区已登记或缺失作用域键：{operation.client_op_id}")
+        workspace_key = f"{key}-e{epoch}" if epoch > 1 else key
+        branch = self._repository.scope_branch_for(workspace_key)
+        if (
+            data.get("workspace_epoch", epoch) != epoch
+            or data.get("branch") != branch
+            or (
+                data.get("managed") is True
+                and not {"workspace_path", "workspace_epoch"} <= data.keys()
+            )
+        ):
+            raise WorkspaceManagerError(f"建区代次或分支不符：{operation.client_op_id}")
+        path = (
+            Path(str(data["workspace_path"]))
+            if "workspace_path" in data
+            else self._repository.workspace_dir_for(workspace_key)
+        )
+        await self._require_vacant(path, branch)
+        parent = await self._require_scope(str(data.get("parent_scope_id")))
+        if (
+            parent.state is not ScopeState.ACTIVE
+            or parent.scope_epoch != operation.scope_epoch
+            or parent.root_epoch != operation.root_epoch
+        ):
+            raise WorkspaceManagerError(f"建区父作用域或代次已变化：{parent.scope_id}")
+        ref = ROOT_INTEGRATION_REF
+        if parent.scope_kind is not ScopeKind.ROOT:
+            ref = f"refs/heads/{self._require_workspace(parent)[1]}"
+        if await self._repository.resolve_ref(ref) != operation.expected_old_head:
+            raise WorkspaceManagerError(f"建区父引用已分叉，保留现场：{ref}")
+        cleanup = asyncio.create_task(
+            self._repository.discard_preparation(
+                workspace_key,
+                path,
+                ref,
+                operation.expected_old_head,
+                self._prepare_claim(operation),
+            )
+        )
         try:
-            return await self._repository.create_scope_workspace(
-                workspace_scope_key,
-                base_commit=base,
-                materialize_from=materialize_from,
-                materialize_pathspecs=materialize_specs,
-                workspace_dir=workspace_dir,
-            )
-        except Exception:
-            candidate = (
-                workspace_dir
-                if workspace_dir is not None
-                else self._repository.workspace_dir_for(workspace_scope_key)
-            )
-            if candidate.exists():
-                with suppress(Exception):
-                    await self._coordinator.release_worktree(candidate)
-            # worktree remove 不删分支：留下即让同键重试撞「分支已存在」。
-            # 只删本次这一条，旧代次分支是回退重放的事实源
-            with suppress(Exception):
-                await self._repository.delete_scope_branch(workspace_scope_key)
-            await self._oplog.abandon(client_op_id)
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            # 解锁、移除工作树、按原值删除分支之间不可因取消丢失归属标记。
+            await finish_rollback(lambda: cleanup)
             raise
+        await self._oplog.abandon(operation.client_op_id)
 
     @asynccontextmanager
     async def _quiesced(self, scope_id: str) -> AsyncIterator[None]:
@@ -1136,24 +1236,22 @@ class WorkspaceManager:
         if gate is None:
             gate = ScopeGate()
             self._gates[scope_id] = gate
-        await self._tree.set_gate_state(scope_id, ScopeGateState.QUIESCING)
         gate.begin_quiescing()
-        outcome = await gate.quiesce(
-            lambda: self._drain_background_writers(scope_id),
-            parent_blocked_on_result=False,
-        )
-        if outcome is not QuiesceOutcome.QUIESCED:
-            if gate.state is not GateState.RUNNING:
-                gate.resume_running()
-            await self._tree.set_gate_state(scope_id, ScopeGateState.RUNNING)
-            raise ScopeQuiesceFailedError(
-                f"作用域闸门未能静止，操作未执行：{scope_id}（{outcome.value}）"
-            )
-        await self._tree.set_gate_state(scope_id, ScopeGateState.QUIESCED)
         try:
+            await self._tree.set_gate_state(scope_id, ScopeGateState.QUIESCING)
+            outcome = await gate.quiesce(
+                lambda: self._drain_background_writers(scope_id),
+                parent_blocked_on_result=False,
+            )
+            if outcome is not QuiesceOutcome.QUIESCED:
+                raise ScopeQuiesceFailedError(
+                    f"作用域闸门未能静止，操作未执行：{scope_id}（{outcome.value}）"
+                )
+            await self._tree.set_gate_state(scope_id, ScopeGateState.QUIESCED)
             yield
         finally:
-            gate.resume_running()
+            if gate.state is not GateState.RUNNING:
+                gate.resume_running()
             await self._tree.set_gate_state(scope_id, ScopeGateState.RUNNING)
 
     async def _drain_background_writers(self, scope_id: str) -> None:

@@ -96,7 +96,11 @@ from workflow_controller.core.workspace.claims import (
     ClaimRejectedError,
 )
 from workflow_controller.core.workspace.manager import RetractTarget, ScopeQuiesceFailedError
-from workflow_controller.core.workspace.tree_runtime import WorkspaceTreeRuntime, load_tree_config
+from workflow_controller.core.workspace.tree_runtime import (
+    WorkspaceTreeRuntime,
+    recovery_tree_config,
+)
+from workflow_controller.kernel.core.session.runtime import finish_rollback
 from workflow_controller.plugin.run_driver import (
     START_LIKE_ACTIONS,
     AllSessionsTerminal,
@@ -225,6 +229,10 @@ class _GroupControlEngine:
             return run  # 终态重复控制 = no-op
         status, reason = next_pause_gear("resume_run", run.status, run.pause_reason)
         rt = coord.get_runtime(run_id)
+        if rt is None and run.kind == RunKind.WORKFLOW:
+            # 恢复错误由逐 Run 核对隔离，不能经组恢复绕过未通过的工作区核对。
+            await coord.check_workspace_resume(run)
+            rt = coord.get_runtime(run_id)
         await coord.apply_pause_state(run_id, rt, status, reason)
         for row in await coord.list_run_session_rows(run_id):
             if row.paused_by != "run":
@@ -243,13 +251,29 @@ class _GroupControlEngine:
     async def stop_run(self, run_id: str) -> RunRecord:
         """终态控制：受理即取得终态裁决权；run 任务收尾轮后统一走终态序列。"""
         coord = self._coord
+        previous = coord.get_runtime(run_id)
         run = await self._gated_run(run_id)
+        rt = coord.get_runtime(run_id)
+        if (
+            previous is not None
+            and previous is not rt
+            and previous.interruption_cleanup is not None
+        ):
+            # 读库时原任务已清理并退场，不再拦截下一次启动，也不干预新实例。
+            if rt is not None:
+                return await coord.get_run(run_id)
+            return await coord.finish_run(run_id, RunStatus.STOPPED)
         if run.status in TERMINAL_STATUSES:
+            if rt is not None and rt.interruption_cleanup is not None:
+                await coord.join_interruption(rt)
             return run  # 查账 no-op（驱动裁决先落账的同款受理）
         # 受理标记先置位（本段无 await）：mint→spawn 窗口内受理的 stop 不再拉起。
         # container 无 spawn，置位即永久残留（无 run 任务退出可清），不设。
         if run.kind == RunKind.WORKFLOW:
             coord.mark_stop_accepted(run_id)
+            if rt is not None and rt.interruption_cleanup is not None:
+                await coord.join_interruption(rt)
+                return await coord.finish_run(run_id, RunStatus.STOPPED)
         await coord.kill_run_processes(run_id)  # 进程组先于 session 停止
         rt = coord.get_runtime(run_id)
         if rt is not None:
@@ -449,9 +473,6 @@ class _TerminalSequencer:
         self._host.cancel_run_timers(run_id)
         if finish_status is None:
             return None
-        run = await coord.get_run(run_id)
-        if run.status in TERMINAL_STATUSES:
-            return run  # 落账前查账：终态已定即受理 no-op，不调 finish
         return await coord.finish_run(run_id, finish_status)
 
 
@@ -467,15 +488,15 @@ class _RecoveryService:
         self,
         coordinator: RunCoordinator,
         run_store: RunStore,
-        orchestrator: Orchestrator,
+        host: RunHost,
         factories: Mapping[str, RunDriverFactory],
         guarded_call: Callable[..., Awaitable[RunDriver]],
-        spawner: Callable[..., None],
+        spawner: Callable[[RunRecord, RunDriver, Iterable[str]], Awaitable[None]],
         state_reconciler: Callable[[RunRecord], Awaitable[None]],
     ) -> None:
         self._coord = coordinator
         self._run_store = run_store
-        self._orch = orchestrator
+        self._host = host
         self._factories = dict(factories)
         self._guarded_call = guarded_call
         self._spawner = spawner
@@ -490,7 +511,7 @@ class _RecoveryService:
             # 成员对账不触碰账面，先于账面守卫：runs 族表缺失的旧库升级形态
             # 不因此漏掉 reviewer 重建（全新安装时名册为空，零成本 no-op）
             await self._members.reconcile(
-                [s.id for s in self._orch.pool.list_sessions()],
+                self._host.loaded_session_ids(),
                 self._reconcile_member,
             )
         if not await self._run_store.has_runs_table():
@@ -504,7 +525,7 @@ class _RecoveryService:
 
     async def _reconcile_member(self, session_id: str) -> None:
         """名册成员对账：按持久化 profile 重建 reviewer 快照（进程重启后不缺位）。"""
-        await self._orch.ensure_reviewer_snapshot(session_id)
+        await self._host.ensure_reviewer_snapshot(session_id)
 
     async def _recover_run(self, run: RunRecord, *, disabled: frozenset[str]) -> None:
         """单 run 恢复管线：分类判定 → 无驱动 run 状态重算 → 驱动重建 → 续跑。"""
@@ -524,7 +545,7 @@ class _RecoveryService:
             if "restore" not in disabled:
                 await self._state_reconciler(run)
             return
-        if "restore" in disabled:
+        if "restore" in disabled or self._coord.get_runtime(run.run_id) is not None:
             return
         factory = self._factories.get(run.format)
         if factory is None:
@@ -543,13 +564,7 @@ class _RecoveryService:
             await self._fail(run, f"unrecoverable: {e}")
             return
         if "resume" not in disabled:
-            self._spawner(
-                run.run_id,
-                run.format,
-                driver,
-                max_parallel=run.max_parallel,
-                session_ids=[m.session_id for m in sessions],
-            )
+            await self._spawner(run, driver, [m.session_id for m in sessions])
             logger.info("boot 恢复 run %s（status=%s）", run.run_id, run.status)
 
     async def _fail(self, run: RunRecord, reason: str) -> None:
@@ -583,7 +598,7 @@ class RunCoordinator:
         decide_timeout_s: float = DECIDE_TIMEOUT_S,
         workspace_drain_hook: BackgroundDrainHook | None = None,
     ) -> None:
-        self._orch = orchestrator
+        self._project_dir = lambda: orchestrator.default_project_dir
         self._run_store = run_store
         self._bus = bus
         # 工作区闸门的可注入后台写进程排空回调（后台写者清单接线前默认无）
@@ -600,18 +615,30 @@ class RunCoordinator:
             self._notify,
             self.run_data_root,
             bus,
+            workspace_attempt=self._workspace_attempt,
+            discarded_member=self._discarded_member,
         )
         self._group_control = _GroupControlEngine(self)
         self._admission = _AdmissionGate(self)
         self._terminal = _TerminalSequencer(self, self._host)
+        self._shutting_down = False
+        self._recovery_lock = asyncio.Lock()
         self._recovery = _RecoveryService(
             self,
             run_store,
-            orchestrator,
+            self._host,
             self._driver_factories,
             self._guarded_factory_call,
-            self._spawn,
+            self._spawn_restored,
             self._reconcile_recovered_run_state,
+        )
+        self._build_export_service = lambda: _rc_helpers.build_export_service(
+            self._run_store,
+            orchestrator.event_router.default_store,
+            self.run_data_root,
+            self._driver_factories.get,
+            self._guarded_factory_call,
+            orchestrator.config,
         )
         self._export_service: RunExportService | None = None
         self._export_service_guard = threading.Lock()
@@ -641,7 +668,7 @@ class RunCoordinator:
 
     def runs_data_root(self) -> Path:
         """项目级 run 数据根（各 run 根的父级）。"""
-        return (self._orch.default_project_dir / ".workflow-controller" / "runs").resolve()
+        return (self._project_dir() / ".workflow-controller" / "runs").resolve()
 
     def run_data_root(self, run_id: str) -> Path:
         """run 数据根目录（run 根，程序与产物的家）。"""
@@ -716,14 +743,7 @@ class RunCoordinator:
             # check-then-set，防两线程各建实例、同 run 串行锁被绕过。
             with self._export_service_guard:
                 if self._export_service is None:
-                    self._export_service = _rc_helpers.build_export_service(
-                        self._run_store,
-                        self._orch.event_router.default_store,
-                        self.run_data_root,
-                        self._driver_factories.get,
-                        self._guarded_factory_call,
-                        self._orch.config,
-                    )
+                    self._export_service = self._build_export_service()
         return await self._export_service.export_run(
             run_id,
             archive=archive,
@@ -749,18 +769,29 @@ class RunCoordinator:
 
     async def restart_run(self, run_id: str) -> RunRecord:
         """终态 run 重开续跑：workflow 恢复驱动，container 立即重估收尾。"""
+        previous = self.get_runtime(run_id)
+        if previous is not None and previous.interruption_cleanup is not None:
+            await self.join_interruption(previous)
         reopened = await self._run_store.reopen(run_id)  # 非终态/implicit 在 store 拒绝
         self._stop_marked.discard(run_id)
         self._run_kinds.pop(run_id, None)
         if reopened.kind == RunKind.WORKFLOW:
-            driver = await self._restore_workflow_run(reopened)
-            self._spawn(
-                run_id,
-                reopened.format,
-                driver,
-                max_parallel=reopened.max_parallel,
-                session_ids=[m.session_id for m in await self._run_store.list_run_sessions(run_id)],
-            )
+            try:
+                driver = await self._restore_workflow_run(reopened)
+                await self._spawn_restored(
+                    reopened, driver, await self.list_run_session_ids(run_id)
+                )
+            except (Exception, asyncio.CancelledError) as exc:
+                detail = str(exc) or type(exc).__name__
+
+                async def fail_reopen() -> None:
+                    """已重开但未能拉起，保留并发停止或工厂已写的终态。"""
+                    current = await self.get_run(run_id)
+                    if run_id not in self._stop_marked and current.status not in TERMINAL_STATUSES:
+                        await self._run_store.finish(run_id, RunStatus.FAILED, error=detail)
+
+                await finish_rollback(fail_reopen)
+                raise
             return await self.get_run(run_id)
         await self._close_container_if_idle(run_id)  # 重开即重估：全终态随即收尾
         return await self.get_run(run_id)
@@ -830,7 +861,7 @@ class RunCoordinator:
             return
         for sid in session_ids:
             self._affiliation.evict(sid)
-            self._orch.discard_deleted_session(sid)
+            self._host.discard_deleted_session(sid)
 
     async def list_run_sessions(self, run_id: str) -> list[RunSessionInfo]:
         """run 名下 session 成员当前事实视图。"""
@@ -871,7 +902,7 @@ class RunCoordinator:
     async def pause_run_session(self, run_id: str, session_id: str) -> None:
         """成员级暂停：用户档记账 + 驱动通知。"""
         await self._require_run_session(run_id, session_id)
-        await self._orch.pause_session(session_id)
+        await self._host.pause_session(session_id)
         await self._run_store.set_session_paused_by(run_id, session_id, "user")
         self._notify_session_control_applied(run_id, session_id, "pause")
 
@@ -884,9 +915,9 @@ class RunCoordinator:
             session_id,
             in_runtimes=run_id in self._runtimes,
             stop_marked=run_id in self._stop_marked,
-            is_resumable=self._orch.is_resumable,
+            is_resumable=self.session_is_resumable,
         )
-        await self._orch.resume_session(session_id)
+        await self._host.resume_session(session_id)
         await self._run_store.set_session_paused_by(run_id, session_id, None)
         self._notify_session_control_applied(run_id, session_id, "resume")
 
@@ -895,13 +926,13 @@ class RunCoordinator:
     async def stop_run_session(self, run_id: str, session_id: str) -> None:
         """成员级停止：驱动通知。"""
         await self._require_run_session(run_id, session_id)
-        await self._orch.stop_session(session_id)
+        await self._host.stop_session(session_id)
         self._notify_session_control_applied(run_id, session_id, "stop")
 
     async def inject_run_session(self, run_id: str, session_id: str, prompt: str) -> None:
         """成员级定向注入：驱动通知。"""
         await self._require_run_session(run_id, session_id)
-        await self._orch.inject_prompt(session_id, prompt)
+        await self._host.inject_session_prompt(session_id, prompt)
         self._notify_session_control_applied(run_id, session_id, "inject")
 
     async def send_run_session(
@@ -921,13 +952,9 @@ class RunCoordinator:
         """
         await self._require_run_session(run_id, session_id)
         run = await self._run_store.get(run_id)
-        # 同步 SQLite 读不上事件循环：经 Orchestrator 缝隙走线程池
-        if self._orch.pool.get(session_id) is None and not await asyncio.to_thread(
-            self._orch.restore_session_from_store,
-            session_id,
-        ):
+        if not await self._host.ensure_session_loaded(session_id):
             raise ValueError(f"session not found: {session_id}")
-        await self._orch.inject_prompt(session_id, prompt)
+        await self._host.inject_session_prompt(session_id, prompt)
         self._notify_session_control_applied(run_id, session_id, "inject")
         if not allow_resume:
             return False
@@ -936,7 +963,7 @@ class RunCoordinator:
             and run_id in self._runtimes
             and run_id not in self._stop_marked
         )
-        if can_resume and self._orch.is_resumable(session_id):
+        if can_resume and self.session_is_resumable(session_id):
             try:
                 await self.resume_run_session(run_id, session_id)
             except (MemberResumeDeniedError, ValueError, RunNotFoundError, SessionNotInRunError):
@@ -981,14 +1008,23 @@ class RunCoordinator:
 
     async def recover_at_boot(self, *, skip: Collection[str] = ()) -> None:
         """boot 恢复对账入口（skip 按步名单跳过，启动路径排障用）。"""
-        await self._discard_restored_terminal_sessions()
-        await self._recovery.recover_at_boot(skip=skip)
+        async with self._recovery_lock:
+            await self._discard_restored_terminal_sessions()
+            await self._recovery.recover_at_boot(skip=skip)
 
     # ── 驱动通道 ────────────────────────────────────────────────
 
     async def shutdown(self) -> None:
         """关停步骤位：各 run 并发收尾（单 run 有界，多 run 不串行累加）；记录保持非终态。"""
-        await _rc_helpers.shutdown_run_runtimes(list(self._runtimes.items()), self._shutdown_run)
+        runtimes = list(self._runtimes.items())
+        for rid, rt in runtimes:
+            if asyncio.current_task() in (rt.interruption_cleanup, self._tasks.get(rid)):
+                raise RuntimeError(f"run {rid} 不能在自身任务内等待关停")
+        self._shutting_down = True
+        await _rc_helpers.shutdown_run_runtimes(runtimes, self._shutdown_run)
+        for rid, rt in runtimes:
+            if rt.interruption_cleanup is not None and self._runtimes.get(rid) is rt:
+                raise TimeoutError(f"run {rid} 中断清理未退出，保留驱动池等待重试")
         self._driver_pools.shutdown()
 
     # ── 组件服务面（模块内组件类经此访问协调器状态与成员原语）──
@@ -1009,37 +1045,70 @@ class RunCoordinator:
         """通知入队并唤醒对应 run 任务。"""
         self._notify(run_id, notification)
 
+    async def check_workspace_resume(self, run: RunRecord) -> None:
+        """无运行时时，组恢复不得绕过已有树的启动核对。"""
+        config = await recovery_tree_config(self._run_store.db_path, run.run_id, run.work_dir)
+        if config is not None and run.run_id not in self._runtimes:
+            raise ValueError(f"run {run.run_id} 工作区尚未恢复")
+
+    def _workspace_attempt(self, run_id: str, cwd: str) -> tuple[str, int] | None:
+        """新成员只能绑定本 Run 当前活动的工作区。"""
+        tree = self._workspace_trees.get(run_id)
+        return tree.scope_tree.workspace_attempt(cwd) if tree else None
+
+    def _discarded_member(self, session_id: str) -> bool:
+        """暂停断点可复用还要求本代工作区没有被回滚废弃。"""
+        if not self._workspace_trees:
+            return False
+        affiliation = self._affiliation.resolve(session_id)
+        if affiliation is None:
+            return False
+        tree = self._workspace_trees.get(affiliation.run_id)
+        if tree is None:
+            return False
+        member = self._host.member_workspace(session_id)
+        if member is None:
+            return False
+        cwd, attempt = member
+        return tree.scope_tree.is_discarded_workspace(
+            cwd, attempt=attempt, owner_ref=_rc_helpers.node_id_of_context(affiliation.context)
+        )
+
     def session_is_resumable(self, session_id: str) -> bool:
         """成员是否可恢复。"""
-        return self._orch.is_resumable(session_id)
+        return self._host.is_resumable(session_id) and not self._discarded_member(session_id)
 
     def session_is_pausable(self, session_id: str) -> bool:
         """成员是否可挂起。"""
-        return self._orch.is_pausable(session_id)
+        return self._host.is_pausable(session_id)
 
     def session_is_terminal(self, session_id: str) -> bool:
         """成员是否已终态。"""
-        return self._orch.is_terminal(session_id)
+        return self._host.is_terminal(session_id) or (
+            bool(self._workspace_trees)
+            and self._host.is_resumable(session_id)
+            and self._discarded_member(session_id)
+        )
 
     def get_session_facts(self, session_id: str) -> SessionFacts | None:
         """成员运行事实（不在池返回 None）。"""
-        return self._orch.get_session_facts(session_id)
+        return self._host.get_session_facts(session_id)
 
     async def resume_session(self, session_id: str) -> None:
         """恢复成员 session。"""
-        await self._orch.resume_session(session_id)
+        await self._host.resume_session(session_id)
 
     async def pause_session(self, session_id: str) -> None:
         """挂起成员 session。"""
-        await self._orch.pause_session(session_id)
+        await self._host.pause_session(session_id)
 
     async def stop_session(self, session_id: str) -> None:
         """停止成员 session。"""
-        await self._orch.stop_session(session_id)
+        await self._host.stop_session(session_id)
 
     async def inject_session_prompt(self, session_id: str, prompt: str) -> None:
         """向成员 session 注入 prompt。"""
-        await self._orch.inject_prompt(session_id, prompt)
+        await self._host.inject_session_prompt(session_id, prompt)
 
     async def kill_run_processes(self, run_id: str) -> None:
         """杀 run 键全部进程。"""
@@ -1080,8 +1149,36 @@ class RunCoordinator:
         await self._apply_pause_state(run_id, rt, status, pause_reason)
 
     async def finish_run(self, run_id: str, finish_status: str) -> RunRecord:
-        """run 落终态并返回记录行。"""
-        return (await self._run_store.finish(run_id, finish_status)).record
+        """停止不改判已提交的终态，包含读取与写入之间的并发提交。"""
+        current = await self.get_run(run_id)
+        if current.status in TERMINAL_STATUSES:
+            return current
+        try:
+            return (await self._run_store.finish(run_id, finish_status)).record
+        except ValueError:
+            winner = await self.get_run(run_id)
+            if winner.status not in TERMINAL_STATUSES:
+                raise
+            return winner
+
+    async def join_interruption(self, rt: RunRuntime) -> None:
+        """等待同一代的清理和主任务退出，外层取消不转交给它们。"""
+        cleanup = rt.interruption_cleanup
+        task = self._tasks.get(rt.run_id)
+        if cleanup is None or self._runtimes.get(rt.run_id) is not rt:
+            return
+        if asyncio.current_task() in (cleanup, task):
+            raise RuntimeError(f"run {rt.run_id} 不能等待自己的中断清理")
+        if not cleanup.done():
+            _, pending = await asyncio.wait({cleanup}, timeout=STOP_DRAIN_TIMEOUT_S)
+            if pending:
+                raise TimeoutError(f"run {rt.run_id} 中断清理超时")
+        if task is not None:
+            # wait 不会将主任务自身的 CancelledError 误当成等待方被取消。
+            _, pending = await asyncio.wait({task}, timeout=TASK_CANCEL_EXIT_TIMEOUT_S)
+            if pending:
+                raise TimeoutError(f"run {rt.run_id} 主任务未退出")
+        cleanup.result()
 
     async def sequence_run_terminal(
         self, run_id: str, *, finish_status: str | None, drain_timeout: float
@@ -1180,7 +1277,7 @@ class RunCoordinator:
     def _run_session_info(self, row: Any, rt: RunRuntime | None) -> RunSessionInfo:
         """记录归属行叠池内实时态，组装 world/API 共用的 RunSessionInfo。"""
         return _rc_helpers.build_run_session_info(
-            row, self._orch.get_session_facts(row.session_id), rt
+            row, self._host.get_session_facts(row.session_id), rt
         )
 
     async def _require_run_session(self, run_id: str, session_id: str) -> None:
@@ -1201,11 +1298,13 @@ class RunCoordinator:
         if not await self._run_store.has_runs_table():
             return
         for run in await self._run_store.list_runs():
+            if run.run_id in self._runtimes:
+                continue
             factory = self._driver_factories.get(run.format)
             if not getattr(factory, "discard_terminal_sessions_at_boot", False):
                 continue
             for member in await self._run_store.list_run_sessions(run.run_id):
-                self._orch.discard_terminal_session(member.session_id)
+                self._host.discard_terminal_session(member.session_id)
 
     async def _reconcile_recovered_run_state(self, run: RunRecord) -> None:
         """boot 后无驱动 run 的状态重算：隐式投影随 ghost 事实、容器全员终态即收尾。"""
@@ -1216,6 +1315,9 @@ class RunCoordinator:
 
     async def _shutdown_run(self, run_id: str, rt: RunRuntime) -> None:
         """单 run 关停收尾：投递 stopped、排空窗（超时走代办快照）后走终态序列。"""
+        if rt.interruption_cleanup is not None:
+            await self.join_interruption(rt)
+            return
         task = self._tasks.get(run_id)
         if task is not None and not task.done():
             self._notify(run_id, ControlNotification(kind=ControlKind.STOPPED))
@@ -1258,6 +1360,29 @@ class RunCoordinator:
             call_driver_soft=self._call_driver_soft,
             persist_driver_state=self._host.persist_driver_state,
         )
+
+    async def _spawn_restored(
+        self, run: RunRecord, driver: RunDriver, session_ids: Iterable[str]
+    ) -> None:
+        """恢复与重开共用：操作账核对前不登记运行时，不发首轮或暂停维护。"""
+        config = await recovery_tree_config(self._run_store.db_path, run.run_id, run.work_dir)
+        tree = None
+        if config is not None:
+            tree = await self._open_workspace_tree(run.run_id, config, existing_only=True)
+        try:
+            self._spawn(
+                run.run_id,
+                run.format,
+                driver,
+                max_parallel=run.max_parallel,
+                session_ids=session_ids,
+            )
+            if tree is not None and run.run_id in self._runtimes:
+                self._workspace_trees[run.run_id] = tree
+                tree = None
+        finally:
+            if tree is not None:
+                tree.close()
 
     def _spawn(
         self,
@@ -1303,11 +1428,12 @@ class RunCoordinator:
         """run 任务退出回调：清运行时/任务注册表与 stale 停止标记，异常留痕。"""
         if self._tasks.get(run_id) is task:
             self._tasks.pop(run_id, None)
+            self._runtimes.pop(run_id, None)
             # 旧任务迟到回调不得清掉同一 run 新任务的停止受理标记。
             self._stop_marked.discard(run_id)
-        tree = self._workspace_trees.pop(run_id, None)
-        if tree is not None:
-            tree.close()  # 释放记录连接（磁盘产物留给 GC）
+            tree = self._workspace_trees.pop(run_id, None)
+            if tree is not None:
+                tree.close()  # 旧任务迟到退出时不得关闭新运行时的树
         if not task.cancelled() and task.exception() is not None:
             logger.error("run %s 任务异常结束", run_id, exc_info=task.exception())
 
@@ -1358,7 +1484,7 @@ class RunCoordinator:
         """implicit 投影唯一写点：任一成员运行→running，否则 paused(projection)；有变才写。"""
         any_running = False
         for row in await self._run_store.list_run_sessions(run_id):
-            facts = self._orch.get_session_facts(row.session_id)
+            facts = self._host.get_session_facts(row.session_id)
             if facts is not None and facts.state == "running":
                 any_running = True
                 break
@@ -1379,15 +1505,15 @@ class RunCoordinator:
         if run.kind != RunKind.CONTAINER or run.status in TERMINAL_STATUSES:
             return
         session_ids = await self._run_store.list_session_ids(run_id)
-        final = self._ghost_final if ghost_recalc else self._orch.is_terminal
+        final = self._ghost_final if ghost_recalc else self._host.is_terminal
         # 重启窗内的终态是瞬态（session 平面直通重启的 stop→重激活之间），不计收口
-        if all(final(sid) and not self._orch.is_restarting(sid) for sid in session_ids):
+        if all(final(sid) and not self._host.is_restarting(sid) for sid in session_ids):
             with contextlib.suppress(Exception):
                 await self._run_store.finish(run_id, RunStatus.COMPLETED)
 
     def _ghost_final(self, sid: str) -> bool:
         """boot 重算的成员终态谓词：ghost 无活运行时，非 running 且非用户暂停即计终态。"""
-        return _rc_helpers.is_ghost_final(self._orch.get_session_facts(sid))
+        return _rc_helpers.is_ghost_final(self._host.get_session_facts(sid))
 
     async def _apply_pause_state(
         self,
@@ -1409,7 +1535,7 @@ class RunCoordinator:
         no_members_before_first_round = not rt.session_ids and rt.rounds < 1
         if has_in_flight_or_deferred or no_members_before_first_round:
             return False
-        return all(self._orch.is_terminal(sid) for sid in rt.session_ids)
+        return all(self.session_is_terminal(sid) for sid in rt.session_ids)
 
     def _should_defer(self, rt: RunRuntime, action: RunAction, *, terminal: bool) -> bool:
         """派发点冻结与准入门：终态轮冻 Start 类；暂停窗冻 Start 类与进程；容量不足挂起。"""
@@ -1435,6 +1561,14 @@ class RunCoordinator:
                 )
                 if finished:
                     return
+        except asyncio.CancelledError:
+            # stop 与宿主关停有各自的收尾调用方；独立取消后运行时即将摘除，
+            # 若留到宿主关停再扫，会遗漏本 Run 的成员、进程和定时器。
+            if not self._shutting_down and rt.run_id not in self._stop_marked:
+                cleanup = asyncio.create_task(self._drain_interrupted_run(rt))
+                rt.interruption_cleanup = cleanup
+                await finish_rollback(lambda: cleanup)
+            raise
         except _DriverError:
             pass  # 账面已收口
         except Exception as e:
@@ -1487,10 +1621,22 @@ class RunCoordinator:
             await self._wait_idle_round(rt)
         return state, first, [], False
 
+    async def _drain_interrupted_run(self, rt: RunRuntime) -> None:
+        """意外中断只回收执行资源，保留上一个已确认的驱动快照和 Run 状态。"""
+        if self._runtimes.get(rt.run_id) is not rt:
+            return
+        rt.poisoned = True
+        for waiter in list(rt.await_tasks):
+            waiter.cancel()
+        await self._terminal.sequence(
+            rt.run_id, finish_status=None, drain_timeout=STOP_DRAIN_TIMEOUT_S
+        )
+
     async def _detach_runtime(self, rt: RunRuntime) -> None:
         """run 任务退出时在检查点锁内摘除运行时登记。"""
         async with rt.checkpoint_lock:
-            if self._runtimes.get(rt.run_id) is rt:
+            # 中断时保留同代登记到完成回调，避免关闭树之前出现第二个收尾者。
+            if rt.interruption_cleanup is None and self._runtimes.get(rt.run_id) is rt:
                 self._runtimes.pop(rt.run_id, None)
 
     async def _resync_pause_from_ledger(self, rt: RunRuntime) -> None:
@@ -1670,7 +1816,6 @@ class RunCoordinator:
         """成员类动作派发；返回 False 表示 action 不属本组。"""
         return await _rc_helpers.dispatch_session_action(
             self._host,
-            self._orch,
             self._notify,
             rt,
             action,
@@ -1706,6 +1851,23 @@ class RunCoordinator:
         # 恢复落账确认：协调器侧无文件态动作，紧随的建区回执即确认
         return isinstance(action, RestoreCommitted)
 
+    async def _open_workspace_tree(
+        self, run_id: str, config: WorkspaceTreeConfig, *, existing_only: bool
+    ) -> WorkspaceTreeRuntime:
+        """只交付完成初始化的树，失败或取消时释放尚未登记的连接。"""
+        tree = WorkspaceTreeRuntime(
+            config,
+            run_id,
+            CheckpointStore(self._run_store.db_path),
+            drain_background_writers=self._workspace_drain_hook,
+        )
+        try:
+            await tree.initialize(existing_only=existing_only)
+        except BaseException:
+            tree.close()
+            raise
+        return tree
+
     async def _ensure_workspace_tree(
         self, rt: RunRuntime, config: WorkspaceTreeConfig | None = None
     ) -> WorkspaceTreeRuntime | None:
@@ -1723,28 +1885,21 @@ class RunCoordinator:
             tree = self._workspace_trees.get(rt.run_id)
             if tree is not None:
                 return tree
+            existing_only = config is None
             if config is None:
-                config = await self._persisted_tree_config(rt.run_id)
+                run = await self._run_store.get(rt.run_id)
+                config = await recovery_tree_config(
+                    self._run_store.db_path, rt.run_id, run.work_dir
+                )
                 if config is None:
                     return None
-            tree = WorkspaceTreeRuntime(
-                config,
-                rt.run_id,
-                CheckpointStore(self._run_store.db_path),
-                drain_background_writers=self._workspace_drain_hook,
-            )
-            await tree.initialize()
+            tree = await self._open_workspace_tree(rt.run_id, config, existing_only=existing_only)
             if self._runtimes.get(rt.run_id) is not rt:
                 # 建树期间运行时已被替换或退出（查询面触发时可能）：树无人清理，不登记
                 tree.close()
                 return None
             self._workspace_trees[rt.run_id] = tree
             return tree
-
-    async def _persisted_tree_config(self, run_id: str) -> WorkspaceTreeConfig | None:
-        """读回 run 盘上持久化的树配置；未开启工作区隔离的 run 返回 None。"""
-        run = await self._run_store.get(run_id)
-        return load_tree_config(run.work_dir, run_id)
 
     async def _ensure_workspace_tree_if_running(self, run_id: str) -> WorkspaceTreeRuntime | None:
         """run 任务之外的取树入口（作用域查询）。
@@ -1793,6 +1948,8 @@ class RunCoordinator:
     ) -> Any:
         """建区执行体：先落编排状态版本，再建工作区并写 scope_start 检查点。"""
         tree = await self._ensure_workspace_tree(rt, action.config)
+        if tree is None:
+            raise RuntimeError(f"工作区初始化期间运行时已退出：{rt.run_id}")
         orchestration_ref = await self._persist_orchestration_ref(rt)
         scope_kind = _WORKSPACE_SCOPE_KINDS.get(action.scope_kind)
         if scope_kind is None:
@@ -1801,7 +1958,7 @@ class RunCoordinator:
         parent_scope_id = (
             tree.root_scope_id if action.parent_scope_id is None else action.parent_scope_id
         )
-        prepared = await tree.manager.prepare_scope_workspace(
+        return await tree.prepare(
             CorePrepareScopeWorkspace(
                 parent_scope_id=parent_scope_id,
                 scope_key=action.scope_key,
@@ -1809,20 +1966,9 @@ class RunCoordinator:
                     scope_kind=scope_kind, owner_ref=action.owner_ref, claims=claims
                 ),
                 client_op_id=action.client_op_id,
-            )
+            ),
+            orchestration_ref,
         )
-        scope = await tree.manager.get_scope(prepared.scope_id)
-        if scope is None:
-            raise RuntimeError(f"建区后作用域记录缺行：{prepared.scope_id}")
-        await tree.record_lifecycle_checkpoint(
-            scope=scope,
-            trigger=CheckpointTrigger.SCOPE_START,
-            workspace_commit=prepared.base_commit,
-            integration_commit=prepared.integration_base_commit,
-            orchestration_state_ref=orchestration_ref,
-            claims=claims,
-        )
-        return prepared
 
     async def _reply_workspace_failure(
         self,
@@ -1880,18 +2026,7 @@ class RunCoordinator:
             return
         try:
             orchestration_ref = await self._persist_orchestration_ref(rt)
-            commit, _branch = await tree.manager.commit_scope_terminal(action.scope_id)
-            scope = await tree.manager.get_scope(action.scope_id)
-            if scope is None:
-                raise RuntimeError(f"终态提交后作用域记录缺行：{action.scope_id}")
-            integration_head = await tree.manager.current_integration_head()
-            checkpoint_id = await tree.record_lifecycle_checkpoint(
-                scope=scope,
-                trigger=CheckpointTrigger.TERMINAL,
-                workspace_commit=commit,
-                integration_commit=integration_head,
-                orchestration_state_ref=orchestration_ref,
-            )
+            commit, checkpoint_id = await tree.commit_terminal(action.scope_id, orchestration_ref)
         except Exception as e:
             await self._reply_workspace_failure(rt, action, error=e)
             return

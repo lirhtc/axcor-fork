@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -332,7 +333,10 @@ async def test_prepare_failure_cleans_created_branch_for_same_key_retry(
     async def fail_on_state_commit(workspace_path: Path, message: str) -> str:
         raise WorkspaceRepositoryError("注入：建区状态提交失败")
 
-    root, repository, manager = build_workspace(tmp_path)
+    # 无待提交的物化文件，允许回收；有暂存内容时须保留，见下一例。
+    root, repository, manager = build_workspace(
+        tmp_path, manifest=WorkspaceManifest(writer_local=())
+    )
     orchestrator = FakeOrchestrator(manager)
     await orchestrator.bootstrap_root()
     monkeypatch.setattr(repository, "commit_workspace_state", fail_on_state_commit)
@@ -354,3 +358,114 @@ async def test_prepare_failure_cleans_created_branch_for_same_key_retry(
     (Path(prepared.workspace_path) / "design" / "a.md").write_text("from-a\n", encoding="utf-8")
     assert isinstance(await orchestrator.integrate("node-a"), ScopeIntegrated)
     assert (root / "design" / "a.md").read_text(encoding="utf-8") == "from-a\n"
+
+
+async def test_prepare_failure_preserves_staged_materialization(tmp_path, monkeypatch):
+    """默认清单已物化三个暂存文件，提交失败不能强删它们。"""
+    _, repository, manager = build_workspace(tmp_path)
+    driver = FakeOrchestrator(manager)
+    await driver.bootstrap_root()
+
+    async def fail_commit(*args):
+        """模拟已物化但尚未提交时的错误。"""
+        raise WorkspaceRepositoryError("commit failed")
+
+    monkeypatch.setattr(repository, "commit_workspace_state", fail_commit)
+    with pytest.raises(WorkspaceRepositoryError, match="保留现场"):
+        await driver.prepare("node-a")
+    path = repository.workspace_dir_for("node-a")
+    assert (path / "run.log").read_text() == "root-log\n"
+    assert (path / "sub/x.log").read_text() == "sub-log\n"
+    assert (path / "op/build/artifact.bin").read_bytes() == b"\x00\x01artifact"
+    assert await repository.resolve_ref("refs/heads/scope/node-a")
+    assert await manager.get_scope("node-a") is None
+
+
+async def test_writer_drain_is_local_and_late_sibling_uses_new_head(tmp_path: Path) -> None:
+    """A 排空时 B 能提交，A 集成后才建区的 C 以新头为基线。"""
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def drain(scope_id: str) -> None:
+        """仅挂住 A 的后台写入。"""
+        if scope_id == "a":
+            entered.set()
+            await release.wait()
+
+    root, _, manager = build_workspace(tmp_path, drain_background_writers=drain)
+    driver = FakeOrchestrator(manager)
+    await driver.bootstrap_root()
+    a = Path((await driver.prepare("a")).workspace_path)
+    b = Path((await driver.prepare("b")).workspace_path)
+    (a / "a.txt").write_text("a")
+    (b / "b.txt").write_text("b")
+    async with asyncio.timeout(20):
+        pending = asyncio.create_task(driver.integrate("a"))
+        await entered.wait()
+        try:
+            head, branch = await manager.commit_scope_terminal("b")
+            assert not pending.done()
+        finally:
+            release.set()
+        integrated = await pending
+    late = await driver.prepare("c")
+    assert late.integration_base_commit == integrated.new_parent_head
+    assert (Path(late.workspace_path) / "a.txt").read_text() == "a"
+    assert not (b / "a.txt").exists()
+    assert not (root / "b.txt").exists()
+    assert (await manager.get_scope("b")).workspace_ref == f"{b}|{branch}"
+    assert run_git(["rev-parse", "HEAD"], b).strip() == head
+
+
+async def test_cancelled_drain_can_retry_on_same_scope(tmp_path: Path) -> None:
+    """取消排空后原作用域可再次进入闸门。"""
+    entered = asyncio.Event()
+
+    async def drain(scope_id: str) -> None:
+        """仅首次进入写者闸门时等待取消。"""
+        if scope_id == "a" and not entered.is_set():
+            entered.set()
+            await asyncio.Event().wait()
+
+    _, _, manager = build_workspace(tmp_path, drain_background_writers=drain)
+    driver = FakeOrchestrator(manager)
+    await driver.bootstrap_root()
+    await driver.prepare("a")
+    task = asyncio.create_task(manager.commit_scope_terminal("a"))
+    await asyncio.wait_for(entered.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert (await manager.get_scope("a")).gate_state.value == "running"
+    await manager.commit_scope_terminal("a")
+
+
+async def test_competing_writer_does_not_change_held_gate(tmp_path, monkeypatch):
+    """重复进入同一闸门失败时不能改变持有者已经静止的状态。"""
+    from workflow_controller.core.workspace.gate import ScopeGateError
+    from workflow_controller.core.workspace.integration import IntegrationCoordinator
+
+    _, _, manager = build_workspace(tmp_path)
+    driver = FakeOrchestrator(manager)
+    await driver.bootstrap_root()
+    await driver.prepare("a")
+    entered, release = asyncio.Event(), asyncio.Event()
+    commit = IntegrationCoordinator.commit_pending_state
+
+    async def hold(self, *args, **kwargs):
+        """在同一写者闸门内等待第二个请求。"""
+        entered.set()
+        await release.wait()
+        return await commit(self, *args, **kwargs)
+
+    monkeypatch.setattr(IntegrationCoordinator, "commit_pending_state", hold)
+    async with asyncio.timeout(10):
+        first = asyncio.create_task(manager.commit_scope_terminal("a"))
+        await entered.wait()
+        try:
+            with pytest.raises(ScopeGateError):
+                await manager.commit_scope_terminal("a")
+            assert (await manager.get_scope("a")).gate_state.value == "quiesced"
+        finally:
+            release.set()
+            await first
+    assert (await manager.get_scope("a")).gate_state.value == "running"

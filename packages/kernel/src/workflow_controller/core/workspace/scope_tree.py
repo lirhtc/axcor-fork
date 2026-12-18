@@ -39,6 +39,7 @@ __all__ = [
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -155,6 +156,11 @@ def _require_valid_parenting(parent: ScopeRecord, child_kind: ScopeKind) -> None
         raise ScopeTreeError("子代理作用域不能直接挂在根作用域下")
 
 
+def _workspace_path(workspace_ref: str) -> Path:
+    """按最后一个分隔符拆出目录，统一符号链接和尾斜杠。"""
+    return Path(workspace_ref.rpartition("|")[0]).expanduser().resolve()
+
+
 class ScopeTree:
     """一棵作用域树的内存记录。"""
 
@@ -164,6 +170,7 @@ class ScopeTree:
         self._children: dict[str, list[str]] = {}
         self._root_scope_id: str | None = None
         self._store = store
+        self._retired: dict[Path, tuple[str, int]] = {}
 
     @property
     def current_root_epoch(self) -> int:
@@ -174,6 +181,41 @@ class ScopeTree:
     def root_scope_id(self) -> str | None:
         """根作用域标识；未建根为 None。"""
         return self._root_scope_id
+
+    def workspace_attempt(self, cwd: str) -> tuple[str, int] | None:
+        """按规范化目录取本次实际占用的作用域与代次。"""
+        path = Path(cwd).expanduser().resolve()
+        for scope in self._scopes.values():
+            if scope.scope_kind is ScopeKind.ROOT or scope.state not in (
+                ScopeState.ACTIVE,
+                ScopeState.AWAITING_INTEGRATION,
+            ):
+                continue
+            if scope.workspace_ref and _workspace_path(scope.workspace_ref) == path:
+                return scope.scope_id, scope.scope_epoch
+        return None
+
+    def remember_retired(self, scope_id: str, epoch: int, workspace_ref: str) -> None:
+        """仅索引记录已确认换代的历史目录，供缺少成员绑定的旧记录查询。"""
+        scope = self._scopes.get(scope_id)
+        if scope is not None and epoch < scope.scope_epoch:
+            self._retired[_workspace_path(workspace_ref)] = (scope_id, epoch)
+
+    def is_discarded_workspace(
+        self, cwd: str, *, attempt: tuple[str, int] | None = None, owner_ref: str | None = None
+    ) -> bool:
+        """成员以绑定代次为准；旧记录遇到活动目录复用时优先保护现任写者。"""
+        if attempt is None:
+            if not cwd or self.workspace_attempt(cwd) is not None:
+                return False
+            attempt = self._retired.get(Path(cwd).expanduser().resolve())
+            if attempt is None:
+                return False
+            record = self._scopes.get(attempt[0])
+            if record and owner_ref and record.owner_ref and owner_ref != record.owner_ref:
+                return False
+        scope = self._scopes.get(attempt[0])
+        return scope is not None and scope.scope_epoch > attempt[1]
 
     async def create_root_scope(
         self,
@@ -248,6 +290,9 @@ class ScopeTree:
             self._scopes[record.scope_id] = record
         self._children = children
         self._root_scope_id = root.scope_id
+        for row in records:
+            if row.state is ScopeState.DISCARDED and row.workspace_ref:
+                self.remember_retired(row.scope_id, row.scope_epoch - 1, row.workspace_ref)
 
     async def create_child_scope(
         self,
@@ -400,6 +445,9 @@ class ScopeTree:
                 gate_state=ScopeGateState.RUNNING,
                 abandon_op_id=abandon_op_id,
             )
+            workspace_ref = self._require(item.scope_id).workspace_ref
+            if workspace_ref:
+                self.remember_retired(item.scope_id, item.new_scope_epoch - 1, workspace_ref)
         await self._persist(*(item.scope_id for item in abandoned))
         return abandoned
 

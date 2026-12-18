@@ -133,16 +133,32 @@ async def rebuild_workspace_tree(
         scope_branches=_scope_branches(records),
         report=report,
     )
+    for scope_id, epoch, ref in await oplog.retired_workspaces():
+        scope_tree.remember_retired(scope_id, epoch, ref)
     report.root_epoch = scope_tree.current_root_epoch
     # 核对可能改动行（补账、后代废弃），盘上核验与降级判定取核对后的账
     settled = await scope_tree.list_all_scopes()
+    occupied = {
+        path.resolve()
+        for record in settled
+        if record.scope_kind is not ScopeKind.ROOT
+        and record.state not in _RECLAIMED_STATES
+        and (path := _workspace_location(record)[0]) is not None
+    }
     for record in settled:
         if record.scope_kind is ScopeKind.ROOT:
             continue
         path, branch = _workspace_location(record)
         if record.state in _LIVE_STATES:
             await _verify_live_workspace(repository, record, path, branch)
-        elif record.state in _RECLAIMED_STATES and path is not None and path.exists():
+        elif (
+            record.state in _RECLAIMED_STATES
+            and path is not None
+            and path.resolve() not in occupied
+            and path.exists()
+        ):
+            if not await repository.matches_checkout(path, branch):
+                raise WorkspaceRecoveryError(f"待释放目录的实际分支不符，保留现场：{path}")
             await integration.release_worktree(path)
     await _restore_runtime_registries(manager, checkpoints, ledger.root_scope_id, settled, report)
     return report
@@ -253,13 +269,28 @@ async def _reconcile_oplog(
             root_scope_id=root_scope_id,
             scope_branches=scope_branches,
         )
+        # 建区从不改写父分支，即使父提交含有同号标记也不能当作建区的新头。
+        if (
+            operation.op_kind == _PREPARE_OP_KIND
+            and operation.phase is OperationPhase.PREPARED
+            and current_head != operation.expected_old_head
+        ):
+            raise WorkspaceRecoveryError(f"建区 {operation.client_op_id} 的父引用 {ref} 已分叉")
         decision = await oplog.resolve(
             operation.client_op_id,
             current_head=current_head,
             read_commit=integration.read_commit_facts,
         )
         if decision.action is RecoveryAction.RETRY_SAFE:
-            await oplog.abandon(operation.client_op_id)
+            if operation.op_kind == _PREPARE_OP_KIND:
+                try:
+                    await manager.abandon_preparation(operation)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    raise WorkspaceRecoveryError(
+                        f"无法安全清理建区 {operation.client_op_id}：{exc}"
+                    ) from exc
+            else:
+                await oplog.abandon(operation.client_op_id)
             report.abandoned_op_ids.append(operation.client_op_id)
         elif decision.action is RecoveryAction.COMPLETE_LEDGER:
             await _complete_ledger(manager, operation)
@@ -274,7 +305,9 @@ async def _reconcile_oplog(
 
 async def _complete_ledger(manager: WorkspaceManager, operation: SagaOperation) -> None:
     """已生效操作的记录变更：建区只收尾不补行，集成补到行上。"""
-    if operation.op_kind == _INTEGRATE_OP_KIND:
+    if operation.op_kind == _PREPARE_OP_KIND:
+        await manager.complete_preparation(operation)
+    elif operation.op_kind == _INTEGRATE_OP_KIND:
         await manager.complete_integration_ledger(operation)
 
 

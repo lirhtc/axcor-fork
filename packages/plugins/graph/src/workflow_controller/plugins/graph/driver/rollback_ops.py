@@ -693,8 +693,8 @@ class GraphRollbackController:
         """恢复时把进行中相位退回登记态，按稳定操作号重发（命中核心侧的幂等面）。
 
         回退中（已合并链与批量链）：核心侧已收尾则返回原结果，未生效则
-        照常执行；废弃中：崩溃窗内废弃是否已执行未知，已换代则显式失败
-        收尾，未执行则照常完成。
+        照常执行；废弃中：同一动作已换代则按原结果回执，其他操作
+        换代仍显式失败，未执行则照常完成。
         """
         for record in self._host.state.operations().values():
             demotable = record.get("phase") == _OP_ABANDONING or (
@@ -960,7 +960,8 @@ class GraphRollbackController:
         if drift is not None:
             self._fail(record, drift)
             return
-        record["abandon_op_id"] = f"rb-abandon-{self._host.next_workspace_seq()}"
+        if not record.get("abandon_op_id"):
+            record["abandon_op_id"] = f"rb-abandon-{self._host.next_workspace_seq()}"
         self._switch_phase(record, _OP_ABANDONING)
         actions.append(
             AbandonScope(

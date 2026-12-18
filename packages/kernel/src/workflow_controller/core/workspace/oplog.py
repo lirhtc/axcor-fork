@@ -172,12 +172,31 @@ class SagaOplog:
         )
         existing = self._operations.get(client_op_id)
         if existing is not None:
+            # 旧建区意图只记三项。确认未生效后按原参数重开，创建凭据只给新尝试。
+            comparison = normalized_metadata
+            if (
+                op_kind == "prepare_scope_workspace"
+                and existing.phase is OperationPhase.ABANDONED
+                and existing.metadata.keys() == {"scope_id", "parent_scope_id", "branch"}
+                and normalized_metadata.get("managed") is True
+            ):
+                comparison = {
+                    key: value
+                    for key, value in normalized_metadata.items()
+                    if key
+                    not in {
+                        "managed",
+                        "workspace_path",
+                        "workspace_epoch",
+                        "previous_workspace_ref",
+                    }
+                }
             parameters_match = (
                 existing.op_kind == op_kind
                 and existing.expected_old_head == expected_old_head
                 and existing.scope_epoch == scope_epoch
                 and existing.root_epoch == root_epoch
-                and existing.metadata == normalized_metadata
+                and existing.metadata == comparison
             )
             if not parameters_match:
                 raise OplogError(f"操作号重复登记且参数不一致：{client_op_id}")
@@ -186,6 +205,7 @@ class SagaOplog:
                 return self._replace_operation(
                     existing,
                     phase=OperationPhase.PREPARED,
+                    metadata=normalized_metadata,
                     actual_new_head=None,
                     result=None,
                     created_at=_now_iso(),
@@ -256,6 +276,22 @@ class SagaOplog:
         """查询操作；不存在返回 None。"""
         await self._load_on_demand()
         return self._operations.get(client_op_id)
+
+    async def retired_workspaces(self) -> list[tuple[str, int, str]]:
+        """同键重建覆盖记录前，建区意图保存了已废弃的上一代引用。"""
+        await self._load_on_demand()
+        retired = []
+        for op in self._operations.values():
+            if op.op_kind != "prepare_scope_workspace" or op.phase is not OperationPhase.COMMITTED:
+                continue
+            match op.metadata:
+                case {
+                    "scope_id": str(scope),
+                    "workspace_epoch": int(epoch),
+                    "previous_workspace_ref": str(ref),
+                } if epoch > 1:
+                    retired.append((scope, epoch - 1, ref))
+        return retired
 
     async def pending_operations(self) -> list[SagaOperation]:
         """列出未收尾操作（意图或已写阶段），建账序。"""

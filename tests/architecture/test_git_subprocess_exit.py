@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 # 允许直接调用 git CLI 的内核模块；其余模块须经二者 API
 GIT_SUBPROCESS_EXIT_MODULES = frozenset(
     {
-        "core/workspace/repository.py",
+        "core/workspace/git_adapter.py",
         "core/workspace/integration.py",
     }
 )
@@ -74,11 +74,11 @@ def _scan_git_invocations(package_root: Path) -> list[str]:
 
 
 def test_git_subprocess_calls_confined_to_git_exit_modules() -> None:
-    """内核里 git CLI 只允许出现在私有仓与集成模块，插件不在本门禁范围。"""
+    """内核里 git CLI 只允许出现在Git 适配器与集成模块，插件不在本门禁范围。"""
     offenders: list[str] = []
     for source_root in source_roots():
         offenders.extend(_scan_git_invocations(source_root / "workflow_controller"))
-    assert not offenders, f"git 子进程调用越界（须经私有仓/集成模块 API）: {offenders}"
+    assert not offenders, f"git 子进程调用越界（须经Git 适配器/集成模块 API）: {offenders}"
 
 
 def test_git_subprocess_gate_recognizes_violation_forms(tmp_path: Path) -> None:
@@ -101,6 +101,7 @@ def test_git_subprocess_gate_recognizes_violation_forms(tmp_path: Path) -> None:
     )
     exit_dir = package_root / "core" / "workspace"
     exit_dir.mkdir()
+    (exit_dir / "git_adapter.py").write_text('run("git", "status")\n', encoding="utf-8")
     (exit_dir / "repository.py").write_text('proc = run("git", "rev-parse")\n', encoding="utf-8")
     plugin_dir = package_root / "plugins" / "legacy"
     plugin_dir.mkdir(parents=True)
@@ -114,4 +115,5 @@ def test_git_subprocess_gate_recognizes_violation_forms(tmp_path: Path) -> None:
         "core/offender.py:5",
         "core/offender.py:6",
         "core/offender.py:7",
+        "core/workspace/repository.py:1",
     ]

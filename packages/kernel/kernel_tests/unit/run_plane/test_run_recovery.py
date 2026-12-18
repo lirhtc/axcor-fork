@@ -585,7 +585,8 @@ class TestShutdown:
         assert env.so.stopped  # 成员经终态序列停止
         assert (await env.coord.run_state(run_id))["metrics"] is None  # 运行时已收尾
 
-    async def test_shutdown_kills_run_key_processes(self, tmp_path):
+    @pytest.mark.parametrize("interrupt", [False, True])
+    async def test_shutdown_kills_run_key_processes(self, tmp_path, interrupt):
         # 关停不遗漏 run 键进程：run 任务收尾退出后，终态序列的 kill_processes
         # 是注册表进程组唯一的杀进程点（setsid 组不随父进程退出），漏杀即
         # 孤儿进程 + 下次 boot 恢复续跑双写
@@ -601,13 +602,63 @@ class TestShutdown:
         manager = getattr(host, "_processes")
         pid = getattr(manager, "_processes")[run_id]["p1"].proc.pid
 
-        await env.coord.shutdown()
-
-        assert not host.process_infos(run_id)  # 注册表已随杀进程回收
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)  # OS 级确认：进程确已死亡
+        try:
+            if interrupt:
+                task = env.coord.get_run_task(run_id)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert env.coord.get_runtime(run_id) is None
+            await env.coord.shutdown()
+            assert not host.process_infos(run_id)
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)  # OS 级确认：进程确已死亡
+        finally:
+            await host.kill_processes(run_id)
         run = await env.store.get(run_id)
         assert run.status == "running" and run.finished_at is None  # 账面非终态
+
+    @pytest.mark.parametrize("stop", [False, True])
+    async def test_control_joins_interrupted_member_cleanup(self, tmp_path, monkeypatch, stop):
+        """取消中的成员排空只有一个执行者，关停或组停都须等到完成。"""
+        env = RecoveryEnv(tmp_path, ResumingFactory())
+        coord = env.coord
+        run_id = await env.start_run()
+        await _until(lambda: _run_armed(env, run_id), "成员未挂靠")
+        entered, release, joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        stop_session = env.so.stop_session
+
+        async def hold(sid):
+            """把独立取消的清理停在成员停止中。"""
+            entered.set()
+            await release.wait()
+            await stop_session(sid)
+
+        original = coord.mark_stop_accepted if stop else coord._shutdown_run
+
+        def observe(*args):
+            """确认控制方已经受理。"""
+            joined.set()
+            return original(*args)
+
+        monkeypatch.setattr(env.so, "stop_session", hold)
+        monkeypatch.setattr(coord, "mark_stop_accepted" if stop else "_shutdown_run", observe)
+        task = coord.get_run_task(run_id)
+        task.cancel()
+        async with asyncio.timeout(5):
+            await entered.wait()
+            closing = asyncio.create_task(coord.stop_run(run_id) if stop else coord.shutdown())
+            await joined.wait()
+            assert not closing.done()
+            task.cancel()
+            release.set()
+            await closing
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert env.so.stopped == await env.store.list_session_ids(run_id)
+        assert (await env.store.get(run_id)).status == ("stopped" if stop else "running")
+        if stop:
+            await coord.shutdown()
 
     async def test_shutdown_persists_final_snapshot_on_finish_after_stop(
         self,
@@ -826,3 +877,85 @@ class TestShutdown:
             await task
         env.factory.driver.release.set()
         assert env.factory.driver.finished.wait(timeout=5)
+
+
+async def test_stop_read_overlaps_interrupted_task_exit(tmp_path, monkeypatch):
+    """读库返回前取消任务已退场，不重复停止成员或残留启动拦截。"""
+    env = RecoveryEnv(tmp_path, ResumingFactory())
+    coord = env.coord
+    rid = await env.start_run()
+    await _until(lambda: _run_armed(env, rid), "成员未挂靠")
+    task = coord.get_run_task(rid)
+    get = coord.get_run
+
+    async def interrupted_read(run_id):
+        """第一次组控读取时让原决策任务完整退场。"""
+        monkeypatch.setattr(coord, "get_run", get)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return await get(run_id)
+
+    monkeypatch.setattr(coord, "get_run", interrupted_read)
+    try:
+        async with asyncio.timeout(5):
+            assert (await coord.stop_run(rid)).status == RunStatus.STOPPED
+        assert rid not in coord._stop_marked and coord.get_run_task(rid) is None
+        assert env.so.stopped == await env.store.list_session_ids(rid)
+    finally:
+        await coord.shutdown()
+
+
+@pytest.mark.parametrize("winner", [RunStatus.COMPLETED, RunStatus.FAILED])
+@pytest.mark.parametrize("before_write", [False, True])
+async def test_stop_preserves_terminal_racing_interruption(
+    tmp_path, monkeypatch, winner, before_write
+):
+    """取消收尾期间或查账之后已有其他终态，停止都返回胜者。"""
+    env = RecoveryEnv(tmp_path, ResumingFactory())
+    coord = env.coord
+    rid = await env.start_run()
+    await _until(lambda: _run_armed(env, rid), "成员未挂靠")
+    entered, release, joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    stop = env.so.stop_session
+    accept = coord.mark_stop_accepted
+    finish = env.store.finish
+
+    async def hold(sid):
+        """暂停在清理成员期间。"""
+        entered.set()
+        await release.wait()
+        await stop(sid)
+
+    def mark(run_id):
+        """让并发写入在停止受理之后发生。"""
+        accept(run_id)
+        joined.set()
+
+    async def race(run_id, status, **kwargs):
+        """在停止的最后一次读取和实际写入之间提交另一终态。"""
+        assert before_write and status == RunStatus.STOPPED
+        await finish(run_id, winner, error="first")
+        return await finish(run_id, status, **kwargs)
+
+    monkeypatch.setattr(env.so, "stop_session", hold)
+    monkeypatch.setattr(coord, "mark_stop_accepted", mark)
+    monkeypatch.setattr(env.store, "finish", race)
+    task = coord.get_run_task(rid)
+    task.cancel()
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+            stopping = asyncio.create_task(coord.stop_run(rid))
+            await joined.wait()
+            if not before_write:
+                await finish(rid, winner, error="first")
+            release.set()
+            result = await stopping
+            assert result.status == winner and result.error == "first"
+            assert await coord.stop_run(rid) == result
+            assert env.so.stopped == await env.store.list_session_ids(rid)
+            assert task.done() and coord.get_runtime(rid) is None
+    finally:
+        release.set()
+        await coord.shutdown()

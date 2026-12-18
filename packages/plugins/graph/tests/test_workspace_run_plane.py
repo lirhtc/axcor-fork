@@ -244,7 +244,7 @@ def _write_agent_chain_workflow(tmp: Path) -> Path:
 async def test_cold_recovery_reused_member_session_integrates_into_root(tmp_path: Path) -> None:
     """进程重启后复用活动成员会话：终态提交 → 验收 → 集成照常走完。
 
-    重启后工作区树不在内存，终态提交与集成按盘上配置重建树执行；节点
+    重启先核对工作区树，随后模拟内存树丢失，终态提交与集成按盘上配置重建树执行；节点
     产出进根检出、作用域工作区释放，下游从集成头建区读得到产出。
     """
     env = GraphRunPlaneEnv(tmp_path, auto_release=False)
@@ -262,11 +262,14 @@ async def test_cold_recovery_reused_member_session_integrates_into_root(tmp_path
 
     # 模拟 kill -9：弃置环境（无 stop 收尾）；重启后成员从持久层恢复为可续跑的暂停态
     rebooted = GraphRunPlaneEnv(tmp_path)
-    rebooted.so.restore_paused_session(sid)
+    rebooted.so.restore_paused_session(sid, cwd=crashed["workspace_path"])
     await rebooted.recover()
     resumed = rebooted.so.sessions[sid]
     await _wait_until(lambda: resumed.state.value == "running", 30.0, "恢复后成员会话未被续跑")
-    assert run_id not in getattr(rebooted.coord, "_workspace_trees")  # 工作区树不在内存
+    trees = getattr(rebooted.coord, "_workspace_trees")
+    assert run_id in trees  # 首轮前已完成恢复
+    trees.pop(run_id).close()  # 再验证运行中丢失内存树的原有路径
+    assert run_id not in trees
 
     rebooted.so.release_all()
     await _wait_until(
