@@ -100,6 +100,7 @@ from workflow_controller.core.workspace.tree_runtime import (
     WorkspaceTreeRuntime,
     recovery_tree_config,
 )
+from workflow_controller.kernel.core.session.runtime import finish_rollback
 from workflow_controller.plugin.run_driver import (
     START_LIKE_ACTIONS,
     AllSessionsTerminal,
@@ -605,6 +606,7 @@ class RunCoordinator:
         self._group_control = _GroupControlEngine(self)
         self._admission = _AdmissionGate(self)
         self._terminal = _TerminalSequencer(self, self._host)
+        self._shutting_down = False
         self._recovery_lock = asyncio.Lock()
         self._recovery = _RecoveryService(
             self,
@@ -756,13 +758,21 @@ class RunCoordinator:
         self._stop_marked.discard(run_id)
         self._run_kinds.pop(run_id, None)
         if reopened.kind == RunKind.WORKFLOW:
-            driver = await self._restore_workflow_run(reopened)
             try:
+                driver = await self._restore_workflow_run(reopened)
                 await self._spawn_restored(
                     reopened, driver, await self.list_run_session_ids(run_id)
                 )
-            except Exception as exc:
-                await self._run_store.finish(run_id, RunStatus.FAILED, error=str(exc))
+            except (Exception, asyncio.CancelledError) as exc:
+                detail = str(exc) or type(exc).__name__
+
+                async def fail_reopen() -> None:
+                    """已重开但未能拉起，保留并发停止或工厂已写的终态。"""
+                    current = await self.get_run(run_id)
+                    if run_id not in self._stop_marked and current.status not in TERMINAL_STATUSES:
+                        await self._run_store.finish(run_id, RunStatus.FAILED, error=detail)
+
+                await finish_rollback(fail_reopen)
                 raise
             return await self.get_run(run_id)
         await self._close_container_if_idle(run_id)  # 重开即重估：全终态随即收尾
@@ -988,6 +998,7 @@ class RunCoordinator:
 
     async def shutdown(self) -> None:
         """关停步骤位：各 run 并发收尾（单 run 有界，多 run 不串行累加）；记录保持非终态。"""
+        self._shutting_down = True
         await _rc_helpers.shutdown_run_runtimes(list(self._runtimes.items()), self._shutdown_run)
         self._driver_pools.shutdown()
 
@@ -1483,6 +1494,12 @@ class RunCoordinator:
                 )
                 if finished:
                     return
+        except asyncio.CancelledError:
+            # stop 与宿主关停有各自的收尾调用方；独立取消后运行时即将摘除，
+            # 若留到宿主关停再扫，会遗漏本 Run 的成员、进程和定时器。
+            if not self._shutting_down and rt.run_id not in self._stop_marked:
+                await finish_rollback(lambda: self._drain_interrupted_run(rt))
+            raise
         except _DriverError:
             pass  # 账面已收口
         except Exception as e:
@@ -1534,6 +1551,17 @@ class RunCoordinator:
             # 挂起前落快照；全员终态且未注入时不挂起、回顶注入防挂起通知
             await self._wait_idle_round(rt)
         return state, first, [], False
+
+    async def _drain_interrupted_run(self, rt: RunRuntime) -> None:
+        """意外中断只回收执行资源，保留上一个已确认的驱动快照和 Run 状态。"""
+        if self._runtimes.get(rt.run_id) is not rt:
+            return
+        rt.poisoned = True
+        for waiter in list(rt.await_tasks):
+            waiter.cancel()
+        await self._terminal.sequence(
+            rt.run_id, finish_status=None, drain_timeout=STOP_DRAIN_TIMEOUT_S
+        )
 
     async def _detach_runtime(self, rt: RunRuntime) -> None:
         """run 任务退出时在检查点锁内摘除运行时登记。"""
@@ -1850,6 +1878,8 @@ class RunCoordinator:
     ) -> Any:
         """建区执行体：先落编排状态版本，再建工作区并写 scope_start 检查点。"""
         tree = await self._ensure_workspace_tree(rt, action.config)
+        if tree is None:
+            raise RuntimeError(f"工作区初始化期间运行时已退出：{rt.run_id}")
         orchestration_ref = await self._persist_orchestration_ref(rt)
         scope_kind = _WORKSPACE_SCOPE_KINDS.get(action.scope_kind)
         if scope_kind is None:

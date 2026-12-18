@@ -1178,12 +1178,13 @@ async def test_fork_blocks_boot_and_reopen_before_first_decide(tmp_path, stopped
         await reopened.coord.shutdown()
 
 
-async def test_recovery_cancellation_and_concurrent_retry(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stopped", [False, True])
+async def test_recovery_cancellation_and_concurrent_retry(tmp_path, monkeypatch, stopped):
     """中断核对关闭未发布的树；并发重试只登记一个运行时且首轮看到已核对的账。"""
     from workflow_controller.core.workspace import tree_runtime
     from workflow_controller.core.workspace.oplog import OperationPhase, SagaOplog
 
-    rid, repo, op = await _interrupted_workspace(tmp_path, stopped=False)
+    rid, repo, op = await _interrupted_workspace(tmp_path, stopped=stopped)
     started = asyncio.Event()
     closed = []
     close = tree_runtime.WorkspaceTreeRuntime.close
@@ -1206,11 +1207,22 @@ async def test_recovery_cancellation_and_concurrent_retry(tmp_path, monkeypatch)
 
     reopened = BridgeHarness(tmp_path, decide)
     coord = reopened.coord
+    runs = []
+    run_loop = coord._run_loop
+
+    async def track_run(rt):
+        """空成员首轮还能收到全员终态，按实际运行时计数。"""
+        runs.append(rt)
+        await run_loop(rt)
+
+    monkeypatch.setattr(coord, "_run_loop", track_run)
     try:
         with monkeypatch.context() as patch:
             patch.setattr(tree_runtime, "rebuild_workspace_tree", block)
             patch.setattr(tree_runtime.WorkspaceTreeRuntime, "close", record_close)
-            recovering = asyncio.create_task(coord.recover_at_boot())
+            recovering = asyncio.create_task(
+                coord.restart_run(rid) if stopped else coord.recover_at_boot()
+            )
             await asyncio.wait_for(started.wait(), 5)
             assert coord.get_runtime(rid) is None and decisions == []
             recovering.cancel()
@@ -1218,14 +1230,18 @@ async def test_recovery_cancellation_and_concurrent_retry(tmp_path, monkeypatch)
                 await recovering
             assert len(closed) == 1
         assert await SagaOplog(repo.tree_dir).pending_operations() == [op]
-        await asyncio.gather(coord.recover_at_boot(), coord.recover_at_boot())
+        if stopped:
+            assert (await coord.get_run(rid)).status == "failed"
+            await coord.restart_run(rid)
+        else:
+            await asyncio.gather(coord.recover_at_boot(), coord.recover_at_boot())
         assert (
             await SagaOplog(repo.tree_dir).get(op.client_op_id)
         ).phase is OperationPhase.ABANDONED
         async with asyncio.timeout(5):
             while not decisions:
                 await asyncio.sleep(0.01)
-        assert decisions == [reopened.driver]
-        assert coord.get_runtime(rid) is not None
+        assert runs == [coord.get_runtime(rid)]
+        assert all(driver is reopened.driver for driver in decisions)
     finally:
         await coord.shutdown()

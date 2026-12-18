@@ -585,7 +585,8 @@ class TestShutdown:
         assert env.so.stopped  # 成员经终态序列停止
         assert (await env.coord.run_state(run_id))["metrics"] is None  # 运行时已收尾
 
-    async def test_shutdown_kills_run_key_processes(self, tmp_path):
+    @pytest.mark.parametrize("interrupt", [False, True])
+    async def test_shutdown_kills_run_key_processes(self, tmp_path, interrupt):
         # 关停不遗漏 run 键进程：run 任务收尾退出后，终态序列的 kill_processes
         # 是注册表进程组唯一的杀进程点（setsid 组不随父进程退出），漏杀即
         # 孤儿进程 + 下次 boot 恢复续跑双写
@@ -601,11 +602,19 @@ class TestShutdown:
         manager = getattr(host, "_processes")
         pid = getattr(manager, "_processes")[run_id]["p1"].proc.pid
 
-        await env.coord.shutdown()
-
-        assert not host.process_infos(run_id)  # 注册表已随杀进程回收
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)  # OS 级确认：进程确已死亡
+        try:
+            if interrupt:
+                task = env.coord.get_run_task(run_id)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert env.coord.get_runtime(run_id) is None
+            await env.coord.shutdown()
+            assert not host.process_infos(run_id)
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)  # OS 级确认：进程确已死亡
+        finally:
+            await host.kill_processes(run_id)
         run = await env.store.get(run_id)
         assert run.status == "running" and run.finished_at is None  # 账面非终态
 
