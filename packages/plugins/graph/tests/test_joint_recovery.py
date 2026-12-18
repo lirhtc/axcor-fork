@@ -28,6 +28,7 @@ from workflow_controller.api.run_api import RunApiInvalidStateError
 from workflow_controller.config.settings import AppConfig
 from workflow_controller.core.workspace.manager import WorkspaceManager
 from workflow_controller.core.workspace.oplog import OperationPhase, SagaOplog
+from workflow_controller.core.workspace.repository import WorkspaceRepository
 from workflow_controller.hooks.server import HookServer
 from workflow_controller.plugin.base import PluginConfig
 from workflow_controller.plugin.registry import PluginRegistry
@@ -48,7 +49,7 @@ async def _boot(root):
     )
 
 
-@pytest.mark.parametrize("interrupt", ["prepare", "execute", "finish"])
+@pytest.mark.parametrize("interrupt", ["prepare", "checkout", "execute", "finish"])
 async def test_paused_agent_rollback_and_reboot(tmp_path, monkeypatch, interrupt):
     """已停旧成员不再激活，独立兄弟保留原工作区和结果。"""
     monkeypatch.chdir(tmp_path)
@@ -106,15 +107,30 @@ nodes:
 """)
     interrupted = asyncio.Event()
     begin = SagaOplog.begin
+    commit = WorkspaceRepository.commit_workspace_state
     abandon = WorkspaceManager.abandon_scope
+    pending = None
 
     async def begin_then_interrupt(self, **kwargs):
         """建区意图已落盘，尚未检出。"""
+        nonlocal pending
         op = await begin(self, **kwargs)
+        if interrupt == "checkout" and not interrupted.is_set():
+            pending = op
         if interrupt == "prepare" and not interrupted.is_set():
             interrupted.set()
             raise asyncio.CancelledError
         return op
+
+    async def interrupt_checkout(self, path, message):
+        """首次检出已完成，尚未提交建区基线。"""
+        if interrupt == "checkout" and not interrupted.is_set():
+            assert path.is_dir() and await self.resolve_ref(
+                f"refs/heads/{pending.metadata['branch']}"
+            )
+            interrupted.set()
+            raise asyncio.CancelledError
+        return await commit(self, path, message)
 
     async def abandon_then_interrupt(self, request):
         """废弃已经落账、工作区已释放，但回执尚未交付。"""
@@ -125,6 +141,7 @@ nodes:
         return result
 
     monkeypatch.setattr(SagaOplog, "begin", begin_then_interrupt)
+    monkeypatch.setattr(WorkspaceRepository, "commit_workspace_state", interrupt_checkout)
     monkeypatch.setattr(WorkspaceManager, "abandon_scope", abandon_then_interrupt)
     orch, api = await _boot(tmp_path)
     try:
@@ -133,13 +150,20 @@ nodes:
         )
         rid = run.run_id
         tree_dir = work / ".workflow-controller" / "scopes" / rid
-        if interrupt == "prepare":
+        if interrupt in {"prepare", "checkout"}:
             await asyncio.wait_for(interrupted.wait(), 10)
             await orch.shutdown()
-            (intent,) = await SagaOplog(tree_dir).pending_operations()
+            if interrupt == "prepare":
+                (intent,) = await SagaOplog(tree_dir).pending_operations()
+            else:
+                intent = pending
             orch, api = await _boot(tmp_path)
             settled = await SagaOplog(tree_dir).get(intent.client_op_id)
             assert settled.phase is OperationPhase.ABANDONED
+            if interrupt == "checkout":
+                repo = WorkspaceRepository(work, rid)
+                assert not repo.workspace_dir_for(intent.metadata["scope_id"]).exists()
+                assert not await repo.resolve_ref(f"refs/heads/{intent.metadata['branch']}")
         async with asyncio.timeout(10):
             paths = dict([await queries.get(), await queries.get()])
             while True:

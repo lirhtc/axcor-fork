@@ -148,26 +148,80 @@ class WorkspaceRepository:
         分支名与默认目录名均取转义作用域键——单会话主写者的固定
         ``root/`` 落点用它保住建区代次命名的分支空间。
         """
+        return await self.checkout_scope(
+            scope_key,
+            base_commit=base_commit,
+            materialize_from=materialize_from,
+            materialize_pathspecs=materialize_pathspecs,
+            workspace_dir=workspace_dir,
+            claim=None,
+        )
+
+    async def checkout_scope(
+        self,
+        scope_key: str,
+        *,
+        base_commit: str,
+        materialize_from: str | None,
+        materialize_pathspecs: Sequence[str],
+        workspace_dir: Path | None,
+        claim: str | None,
+    ) -> ScopeWorkspace:
+        """按意图检出并提交，托管工作树的临时锁由记账方解除。"""
         if not scope_key or "/" in scope_key:
             raise WorkspaceRepositoryError(f"非法 scope_key：{scope_key!r}")
         branch = self.scope_branch_for(scope_key)
         workspace_path = (
             workspace_dir if workspace_dir is not None else self.workspace_dir_for(scope_key)
         )
-        if workspace_path.exists():
+        if workspace_path.exists() or workspace_path.is_symlink():
             raise WorkspaceRepositoryError(f"作用域工作区已存在：{workspace_path}")
         await self._git.add_worktree(
-            workspace_path, branch, base_commit, materialize_from, materialize_pathspecs
+            workspace_path, branch, base_commit, materialize_from, materialize_pathspecs, claim
         )
-        base_commit_after_materialize = await self.commit_workspace_state(
-            workspace_path, f"scope {scope_key} base"
-        )
+        message = f"scope {scope_key} base"
+        if claim:
+            message += f"\n\n{claim}"
+        base_commit_after_materialize = await self.commit_workspace_state(workspace_path, message)
         return ScopeWorkspace(
             scope_key=scope_key,
             path=workspace_path,
             branch=branch,
             base_commit=base_commit_after_materialize,
         )
+
+    async def unlock_preparation(self, scope_key: str, claim: str) -> None:
+        """已记新头后才允许解除托管工作树的建区锁。"""
+        await self._git.unlock_preparation(self.workspace_dir_for(scope_key), claim)
+
+    async def scope_resources_present(self, path: Path, branch: str) -> bool:
+        """任一路径、引用或工作树登记仍在就不能当作空闲。"""
+        return (
+            path.exists()
+            or path.is_symlink()
+            or await self.resolve_ref(f"refs/heads/{branch}") is not None
+            or await self._git.has_registration(path)
+        )
+
+    async def matches_checkout(self, path: Path, branch: str) -> bool:
+        """核实该目录当前仍是指定分支的工作区。"""
+        return await self._git.matches_checkout(path, branch)
+
+    async def discard_preparation(
+        self, scope_key: str, path: Path, parent_ref: str, base: str, claim: str | None
+    ) -> None:
+        """仅授权私有仓内的默认托管目录，禁止追随被替换的路径。"""
+        branch = self.scope_branch_for(scope_key)
+        if not await self.scope_resources_present(path, branch):
+            return
+        if (
+            not claim
+            or path != self.workspace_dir_for(scope_key)
+            or path.resolve() != path
+            or self.repo_dir.resolve() != self.repo_dir
+        ):
+            raise WorkspaceRepositoryError(f"无法确认托管建区归属，保留现场：{path}")
+        await self._git.discard_preparation(path, branch, parent_ref, base, claim)
 
     async def commit_workspace_state(self, workspace_path: Path, message: str) -> str:
         """全量暂存并提交工作区当前状态，返回提交号。"""

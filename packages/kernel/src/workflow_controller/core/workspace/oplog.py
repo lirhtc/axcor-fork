@@ -172,12 +172,31 @@ class SagaOplog:
         )
         existing = self._operations.get(client_op_id)
         if existing is not None:
+            # 旧建区意图只记三项。确认未生效后按原参数重开，创建凭据只给新尝试。
+            comparison = normalized_metadata
+            if (
+                op_kind == "prepare_scope_workspace"
+                and existing.phase is OperationPhase.ABANDONED
+                and existing.metadata.keys() == {"scope_id", "parent_scope_id", "branch"}
+                and normalized_metadata.get("managed") is True
+            ):
+                comparison = {
+                    key: value
+                    for key, value in normalized_metadata.items()
+                    if key
+                    not in {
+                        "managed",
+                        "workspace_path",
+                        "workspace_epoch",
+                        "previous_workspace_ref",
+                    }
+                }
             parameters_match = (
                 existing.op_kind == op_kind
                 and existing.expected_old_head == expected_old_head
                 and existing.scope_epoch == scope_epoch
                 and existing.root_epoch == root_epoch
-                and existing.metadata == normalized_metadata
+                and existing.metadata == comparison
             )
             if not parameters_match:
                 raise OplogError(f"操作号重复登记且参数不一致：{client_op_id}")
@@ -186,6 +205,7 @@ class SagaOplog:
                 return self._replace_operation(
                     existing,
                     phase=OperationPhase.PREPARED,
+                    metadata=normalized_metadata,
                     actual_new_head=None,
                     result=None,
                     created_at=_now_iso(),

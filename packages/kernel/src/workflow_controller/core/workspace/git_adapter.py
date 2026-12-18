@@ -254,10 +254,12 @@ class GitWorkspace:
         base_commit: str,
         materialize_from: str | None,
         materialize_pathspecs: Sequence[str],
+        claim: str | None,
     ) -> None:
-        """检出指定分支并按需从源提交物化路径。"""
+        """托管建区随 worktree add 写入本次意图的锁标识。"""
+        lock = ["--lock", "--reason", claim] if claim else []
         await self._run_repo_git(
-            ["worktree", "add", "--quiet", "-b", branch, str(workspace_path), base_commit]
+            ["worktree", "add", "--quiet", *lock, "-b", branch, str(workspace_path), base_commit]
         )
         if materialize_from is not None:
             paths = await self._enumerate_commit_paths(materialize_from, materialize_pathspecs)
@@ -265,6 +267,89 @@ class GitWorkspace:
                 await self._run_workspace_git(
                     workspace_path, ["checkout", "--quiet", materialize_from, "--", *chunk]
                 )
+
+    def _worktree_admin(self, path: Path) -> Path:
+        """双向核对工作树指针，禁止经软链接或外部登记定位私有仓。"""
+        pointer = path / ".git"
+        if path.resolve() != path or pointer.is_symlink() or not pointer.is_file():
+            raise WorkspaceRepositoryError(f"工作树指针缺失或被替换：{path}")
+        prefix = f"gitdir: {self.repo_dir}/worktrees/"
+        raw = pointer.read_text(encoding="utf-8").removesuffix("\n")
+        name = raw.removeprefix(prefix)
+        if not raw.startswith(prefix) or name in {"", ".", ".."} or "/" in name:
+            raise WorkspaceRepositoryError(f"工作树指针不属于私有仓：{path}")
+        admin = self.repo_dir / "worktrees" / name
+        back = admin / "gitdir"
+        if (
+            admin.resolve() != admin
+            or back.is_symlink()
+            or (admin / "commondir").is_symlink()
+            or back.read_text().removesuffix("\n") != str(pointer)
+            or (admin / "commondir").read_text().strip() != "../.."
+        ):
+            raise WorkspaceRepositoryError(f"工作树登记不符，保留现场：{path}")
+        return admin
+
+    async def unlock_preparation(self, path: Path, claim: str, *, required: bool = False) -> None:
+        """只解除本次建区的锁，记新头后中断可重复完成。"""
+        lock = self._worktree_admin(path) / "locked"
+        if not required and not lock.exists() and not lock.is_symlink():
+            return
+        if lock.is_symlink() or not lock.is_file() or lock.read_text().strip() != claim:
+            raise WorkspaceRepositoryError(f"工作树锁已被替换：{path}")
+        await self._run_repo_git(["worktree", "unlock", str(path)])
+
+    async def _registration(self, path: Path) -> dict[str, str]:
+        """取私有仓声明的实际检出位置、分支、头与锁。"""
+        data = await self._run_repo_git(["worktree", "list", "--porcelain", "-z"])
+        records = data.split("\0\0")
+        for entry in records:
+            if entry.startswith(f"worktree {path}\0"):
+                fields = dict(line.partition(" ")[::2] for line in entry.split("\0"))
+                branch = fields.get("branch")
+                if branch and sum(f"branch {branch}" in item.split("\0") for item in records) != 1:
+                    raise WorkspaceRepositoryError(f"分支被多个工作树占用，保留现场：{branch}")
+                return fields
+        return {}
+
+    async def has_registration(self, path: Path) -> bool:
+        """目录不在时仍可能留有独立的 Git 工作树登记。"""
+        return bool(await self._registration(path.resolve()))
+
+    async def matches_checkout(self, path: Path, branch: str) -> bool:
+        """已释放的作用域不得删掉复用该目录的其他检出。"""
+        entry = await self._registration(path.resolve())
+        return entry.get("branch") == f"refs/heads/{branch}"
+
+    async def discard_preparation(
+        self, path: Path, branch: str, parent_ref: str, base: str, claim: str
+    ) -> None:
+        """仅撤销本次未登记且无文件变化的建区，引用删除也须匹配刚核对的值。"""
+        ref = f"refs/heads/{branch}"
+        self._worktree_admin(path)
+        entry = await self._registration(path)
+        head = await self.resolve_ref(ref)
+        if not head or entry.get("HEAD") != head or entry.get("branch") != ref:
+            raise WorkspaceRepositoryError(f"建区引用不符，保留现场：{path}")
+        if entry.get("locked") != claim:
+            raise WorkspaceRepositoryError(f"无法确认工作树归属，保留现场：{path}")
+        if head != base:
+            # 提交已完成、记录新头前中断。只认本次意图的单亲空提交。
+            facts = await self._run_repo_git(["log", "-1", "--format=%P%x00%T%x00%b", head])
+            base_tree = (await self._run_repo_git(["rev-parse", f"{base}^{{tree}}"])).strip()
+            if facts.strip().split("\0") != [base, base_tree, claim]:
+                raise WorkspaceRepositoryError(f"建区历史变动，保留现场：{path}")
+        status = await self._run_workspace_git(
+            path, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored"]
+        )
+        flags = await self._run_workspace_git(path, ["ls-files", "-v", "-z"])
+        if status or any(item and not item.startswith("H ") for item in flags.split("\0")):
+            raise WorkspaceRepositoryError(f"工作区有改动或无法确认干净，保留现场：{path}")
+        if entry != await self._registration(path) or await self.resolve_ref(parent_ref) != base:
+            raise WorkspaceRepositoryError(f"工作树登记已变化，保留现场：{path}")
+        await self.unlock_preparation(path, claim, required=True)
+        await self._run_repo_git(["worktree", "remove", str(path)])
+        await self._run_repo_git(["update-ref", "--no-deref", "-d", ref, head])
 
     async def commit_workspace_state(self, workspace_path: Path, message: str) -> str:
         """全量暂存并提交工作区当前状态，返回提交号。"""

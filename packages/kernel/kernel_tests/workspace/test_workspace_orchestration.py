@@ -333,7 +333,10 @@ async def test_prepare_failure_cleans_created_branch_for_same_key_retry(
     async def fail_on_state_commit(workspace_path: Path, message: str) -> str:
         raise WorkspaceRepositoryError("注入：建区状态提交失败")
 
-    root, repository, manager = build_workspace(tmp_path)
+    # 无待提交的物化文件，允许回收；有暂存内容时须保留，见下一例。
+    root, repository, manager = build_workspace(
+        tmp_path, manifest=WorkspaceManifest(writer_local=())
+    )
     orchestrator = FakeOrchestrator(manager)
     await orchestrator.bootstrap_root()
     monkeypatch.setattr(repository, "commit_workspace_state", fail_on_state_commit)
@@ -355,6 +358,27 @@ async def test_prepare_failure_cleans_created_branch_for_same_key_retry(
     (Path(prepared.workspace_path) / "design" / "a.md").write_text("from-a\n", encoding="utf-8")
     assert isinstance(await orchestrator.integrate("node-a"), ScopeIntegrated)
     assert (root / "design" / "a.md").read_text(encoding="utf-8") == "from-a\n"
+
+
+async def test_prepare_failure_preserves_staged_materialization(tmp_path, monkeypatch):
+    """默认清单已物化三个暂存文件，提交失败不能强删它们。"""
+    _, repository, manager = build_workspace(tmp_path)
+    driver = FakeOrchestrator(manager)
+    await driver.bootstrap_root()
+
+    async def fail_commit(*args):
+        """模拟已物化但尚未提交时的错误。"""
+        raise WorkspaceRepositoryError("commit failed")
+
+    monkeypatch.setattr(repository, "commit_workspace_state", fail_commit)
+    with pytest.raises(WorkspaceRepositoryError, match="保留现场"):
+        await driver.prepare("node-a")
+    path = repository.workspace_dir_for("node-a")
+    assert (path / "run.log").read_text() == "root-log\n"
+    assert (path / "sub/x.log").read_text() == "sub-log\n"
+    assert (path / "op/build/artifact.bin").read_bytes() == b"\x00\x01artifact"
+    assert await repository.resolve_ref("refs/heads/scope/node-a")
+    assert await manager.get_scope("node-a") is None
 
 
 async def test_writer_drain_is_local_and_late_sibling_uses_new_head(tmp_path: Path) -> None:

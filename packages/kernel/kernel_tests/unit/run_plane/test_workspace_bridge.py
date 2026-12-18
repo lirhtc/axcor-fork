@@ -1412,6 +1412,9 @@ async def test_workspace_generation_survives_reboot_and_directory_reuse(
         (new_path / "owned").write_text("keep")
         await coord.pause_run(rid)
         await tree.scope_tree.set_state(key, ScopeState.AWAITING_INTEGRATION)
+        if reuse == "other_scope":
+            await tree.manager.release_scope("a")
+            assert (new_path / "owned").read_text() == "keep"
         assert not coord.session_is_resumable(old) and coord.session_is_terminal(old)
         assert coord.session_is_resumable(new) and not coord.session_is_terminal(new)
         assert not coord._admission.admit(rt)
