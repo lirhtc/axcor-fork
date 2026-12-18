@@ -258,6 +258,10 @@ class _GroupControlEngine:
         # container 无 spawn，置位即永久残留（无 run 任务退出可清），不设。
         if run.kind == RunKind.WORKFLOW:
             coord.mark_stop_accepted(run_id)
+            rt = coord.get_runtime(run_id)
+            if rt is not None and rt.interruption_cleanup is not None:
+                await asyncio.shield(rt.interruption_cleanup)
+                return await coord.finish_run(run_id, RunStatus.STOPPED)
         await coord.kill_run_processes(run_id)  # 进程组先于 session 停止
         rt = coord.get_runtime(run_id)
         if rt is not None:
@@ -1252,6 +1256,9 @@ class RunCoordinator:
 
     async def _shutdown_run(self, run_id: str, rt: RunRuntime) -> None:
         """单 run 关停收尾：投递 stopped、排空窗（超时走代办快照）后走终态序列。"""
+        if rt.interruption_cleanup is not None:
+            await asyncio.shield(rt.interruption_cleanup)
+            return
         task = self._tasks.get(run_id)
         if task is not None and not task.done():
             self._notify(run_id, ControlNotification(kind=ControlKind.STOPPED))
@@ -1498,7 +1505,9 @@ class RunCoordinator:
             # stop 与宿主关停有各自的收尾调用方；独立取消后运行时即将摘除，
             # 若留到宿主关停再扫，会遗漏本 Run 的成员、进程和定时器。
             if not self._shutting_down and rt.run_id not in self._stop_marked:
-                await finish_rollback(lambda: self._drain_interrupted_run(rt))
+                cleanup = asyncio.create_task(self._drain_interrupted_run(rt))
+                rt.interruption_cleanup = cleanup
+                await finish_rollback(lambda: cleanup)
             raise
         except _DriverError:
             pass  # 账面已收口

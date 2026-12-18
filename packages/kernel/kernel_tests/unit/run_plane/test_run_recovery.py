@@ -618,6 +618,48 @@ class TestShutdown:
         run = await env.store.get(run_id)
         assert run.status == "running" and run.finished_at is None  # 账面非终态
 
+    @pytest.mark.parametrize("stop", [False, True])
+    async def test_control_joins_interrupted_member_cleanup(self, tmp_path, monkeypatch, stop):
+        """取消中的成员排空只有一个执行者，关停或组停都须等到完成。"""
+        env = RecoveryEnv(tmp_path, ResumingFactory())
+        coord = env.coord
+        run_id = await env.start_run()
+        await _until(lambda: _run_armed(env, run_id), "成员未挂靠")
+        entered, release, joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        stop_session = env.so.stop_session
+
+        async def hold(sid):
+            """把独立取消的清理停在成员停止中。"""
+            entered.set()
+            await release.wait()
+            await stop_session(sid)
+
+        original = coord.mark_stop_accepted if stop else coord._shutdown_run
+
+        def observe(*args):
+            """确认控制方已经受理。"""
+            joined.set()
+            return original(*args)
+
+        monkeypatch.setattr(env.so, "stop_session", hold)
+        monkeypatch.setattr(coord, "mark_stop_accepted" if stop else "_shutdown_run", observe)
+        task = coord.get_run_task(run_id)
+        task.cancel()
+        async with asyncio.timeout(5):
+            await entered.wait()
+            closing = asyncio.create_task(coord.stop_run(run_id) if stop else coord.shutdown())
+            await joined.wait()
+            assert not closing.done()
+            task.cancel()
+            release.set()
+            await closing
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert env.so.stopped == await env.store.list_session_ids(run_id)
+        assert (await env.store.get(run_id)).status == ("stopped" if stop else "running")
+        if stop:
+            await coord.shutdown()
+
     async def test_shutdown_persists_final_snapshot_on_finish_after_stop(
         self,
         tmp_path,

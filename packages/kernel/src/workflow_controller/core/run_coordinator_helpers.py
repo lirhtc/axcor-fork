@@ -203,6 +203,7 @@ class RunRuntime:
     workspace_tree_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     amt_injected: bool = False  # AllSessionsTerminal 已注入（防重复；新派发复位）
     rounds: int = 0  # decide 轮次（超时/异常报错点名用）
+    interruption_cleanup: asyncio.Task[None] | None = None  # 独立取消已接管清理，后到的控制方等待它
     await_tasks: set[asyncio.Task[None]] = field(default_factory=set)  # 未结束的 session 等待任务
     driver_calls: set[Future[Any]] = field(
         default_factory=set
