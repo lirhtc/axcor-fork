@@ -125,6 +125,7 @@ from workflow_controller.plugin.file_changes import (
 from workflow_controller.plugin.registry import PluginRegistry
 from workflow_controller.session.events import Event, EventType
 from workflow_controller.session.manager import SessionPool
+from workflow_controller.session.roster import PluginSessions
 from workflow_controller.session.session import SessionState
 from workflow_controller.store.event_router import EventStoreRouter
 from workflow_controller.watchdog.core import WatchdogCore
@@ -1715,6 +1716,7 @@ class Orchestrator:
             self._evaluators,
             self._evaluator_locks,
             self.auth_rotator,
+            default_runtime=self.config.runtime,
         )
 
     async def _handle_session_limit(self, event: Event) -> bool:
@@ -2366,7 +2368,7 @@ class Orchestrator:
         self.event_router.set_run_stamper(
             lambda sid: self._affiliation.resolve(sid) if self._affiliation is not None else None
         )
-        self.pool = SessionPool()
+        self.pool = SessionPool(default_runtime=self.config.runtime)
         # 反向注入：让 pool._persist_session 能调到 event_router.store_session
         # 落盘到 events.db 的 sessions 表。漏调这条会导致 _persist_session 一直
         # return None（_event_router is None），events.db sessions 表没人写，
@@ -2439,7 +2441,7 @@ class Orchestrator:
         # loop. 200 is generous for a healthy 5-stage pipeline with retries.
         self._stop_block_counts = {}
         self._stop_block_limit = 200
-        self._plugin_registry: PluginRegistry = PluginRegistry()
+        self._plugin_registry: PluginRegistry = PluginRegistry(sessions=PluginSessions.bind(self))
         self.file_changes = FileChangeRegistry()
         self.file_changes.bind(self.bus)
 

@@ -22,12 +22,7 @@ run 的唯一控制/观测入口：启停查、组控、转向、成员操作、
 
 from __future__ import annotations
 
-import asyncio
 import json
-import logging
-import threading
-import time
-import uuid
 from pathlib import Path
 from typing import Any
 
@@ -38,130 +33,15 @@ from starlette.background import BackgroundTask
 
 from workflow_controller.api.http.routes.common import get_core_api
 from workflow_controller.api.run_api import (
+    RunApiExportRefusedError,
     RunApiInvalidStateError,
     RunApiNotFoundError,
     RunApiSessionNotFoundError,
     run_record_to_dict,
 )
-
-logger = logging.getLogger(__name__)
+from workflow_controller.api.run_exports import ExportPendingError
 
 router = APIRouter()
-
-# ── 异步导出任务注册表 ─────────────────────────────────────────────
-# task_id -> {run_id, status(running/done/error), done, total, error,
-#             result, zip_path, cancel, done_at}
-_EXPORT_TASKS: dict[str, dict[str, Any]] = {}
-_EXPORT_LOCK = threading.Lock()
-# 终态任务保留窗口（前端延迟下载/读错误信息）；超时由后台线程回收 zip
-_EXPORT_TTL = 3600.0
-_EXPORT_SWEEP_INTERVAL = 600.0
-_EXPORT_JANITOR_STARTED = False
-
-
-class _ExportCancelledError(Exception):
-    """客户端 cancel 时中断后台导出线程。"""
-
-
-def _sweep_exports_locked() -> None:
-    now = time.monotonic()
-    expired = [
-        tid
-        for tid, t in _EXPORT_TASKS.items()
-        if t.get("done_at") is not None and now - t["done_at"] > _EXPORT_TTL
-    ]
-    for tid in expired:
-        t = _EXPORT_TASKS.pop(tid)
-        zip_path = t.get("zip_path")
-        if zip_path:
-            # 只删 zip 本身：export/ 目录还装着同 run 的 bundle 目录与其他
-            # 尚未结束的导出的产物，整目录删除会误伤并发的重导出。zip 按任务
-            # 唯一命名（archive_name），删的是本任务自己的产物，不影响重导出。
-            Path(zip_path).unlink(missing_ok=True)
-
-
-def _start_exports_janitor_locked() -> None:
-    global _EXPORT_JANITOR_STARTED
-    if _EXPORT_JANITOR_STARTED:
-        return
-    _EXPORT_JANITOR_STARTED = True
-
-    def _arm() -> None:
-        timer = threading.Timer(_EXPORT_SWEEP_INTERVAL, _janitor)
-        timer.daemon = True
-        timer.start()
-
-    def _janitor() -> None:
-        try:
-            with _EXPORT_LOCK:
-                _sweep_exports_locked()
-        finally:
-            _arm()
-
-    _arm()
-
-
-def _run_export_task(task_id: str, run_id: str, api: Any) -> None:
-    """后台线程跑导出；progress_cb 逐会话上报进度，cancel 中断。"""
-    loop = asyncio.new_event_loop()
-    try:
-
-        def cb(done: int, total: int) -> None:
-            with _EXPORT_LOCK:
-                t = _EXPORT_TASKS.get(task_id)
-                if t is None or t.get("cancel"):
-                    raise _ExportCancelledError()
-                t["done"] = done
-                t["total"] = total
-
-        result = loop.run_until_complete(
-            api.run.export_run(
-                run_id,
-                archive=True,
-                progress_cb=cb,
-                archive_name=f"{run_id}-bundle-{task_id}.zip",
-            )
-        )
-        with _EXPORT_LOCK:
-            t = _EXPORT_TASKS.get(task_id)
-            if t is not None and not t.get("cancel"):
-                t.update(
-                    {
-                        "status": "done",
-                        "result": result,
-                        "zip_path": result.get("archive"),
-                        "done_at": time.monotonic(),
-                    }
-                )
-                return
-        # 已取消：回收本次产物
-        _cleanup_export_archive(result)
-    except _ExportCancelledError:
-        with _EXPORT_LOCK:
-            _EXPORT_TASKS.pop(task_id, None)
-    except Exception as exc:
-        logger.exception("run %s export failed", run_id)
-        with _EXPORT_LOCK:
-            t = _EXPORT_TASKS.get(task_id)
-            if t is not None:
-                t.update(
-                    {
-                        "status": "error",
-                        "error": f"{type(exc).__name__}: {exc}",
-                        "done_at": time.monotonic(),
-                    }
-                )
-    finally:
-        loop.close()
-
-
-def _cleanup_export_archive(result: dict[str, Any] | None) -> None:
-    # 只删 zip 文件：bundle 目录是最后一次完整导出的发布产物，保留可被后续
-    # 下载/覆盖复用，整目录删除会连带清掉它。zip 按任务唯一命名，删的是本
-    # 任务自己的产物，不碰同 run 更新一次导出的 zip。
-    if not result or not result.get("archive"):
-        return
-    Path(result["archive"]).unlink(missing_ok=True)
 
 
 async def _read_json_object(request: Request, *, optional: bool = False) -> dict[str, Any]:
@@ -362,93 +242,42 @@ async def export_run(request: Request, run_id: str) -> dict[str, Any]:
     同步段只做形态校验（不在账 404 / 隐式或 pending 409），真正导出在
     后台线程执行，逐会话上报 done/total 进度。
     """
-    api = get_core_api(request)
     try:
-        run = await api.run.get_run(run_id)
+        return {"task_id": await get_core_api(request).run.exports.start(run_id)}
     except RunApiNotFoundError as e:
         raise HTTPException(404, f"run 不存在：{run_id}") from e
-    refusal = api.run.export_refusal_reason(run)
-    if refusal is not None:
-        raise HTTPException(409, refusal)
-
-    task_id = uuid.uuid4().hex
-    with _EXPORT_LOCK:
-        _sweep_exports_locked()
-        _start_exports_janitor_locked()
-        _EXPORT_TASKS[task_id] = {
-            "run_id": run_id,
-            "status": "running",
-            "done": 0,
-            "total": 0,
-            "error": None,
-            "result": None,
-            "zip_path": None,
-            "cancel": False,
-            "done_at": None,
-        }
-    threading.Thread(
-        target=_run_export_task,
-        args=(task_id, run_id, api),
-        daemon=True,
-    ).start()
-    return {"task_id": task_id}
+    except RunApiExportRefusedError as e:
+        raise HTTPException(409, str(e)) from e
 
 
 @router.get("/{run_id}/export/{task_id}")
-async def export_progress(run_id: str, task_id: str) -> dict[str, Any]:
-    """导出进度轮询：status=running/done/error，done/total 逐会话计数。"""
-    with _EXPORT_LOCK:
-        t = _EXPORT_TASKS.get(task_id)
-        if t is None:
-            raise HTTPException(404, "导出任务不存在：可能已被回收或取消")
-        if t["run_id"] != run_id:
-            raise HTTPException(404, "导出任务不属于该 run")
-        snapshot = {
-            "status": t["status"],
-            "done": t["done"],
-            "total": t["total"],
-            "error": t["error"],
-        }
-    return snapshot
+async def export_progress(request: Request, run_id: str, task_id: str) -> dict[str, Any]:
+    """导出进度轮询。"""
+    try:
+        return get_core_api(request).run.exports.progress(run_id, task_id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 @router.post("/{run_id}/export/{task_id}/cancel")
-async def export_cancel(run_id: str, task_id: str) -> dict[str, Any]:
-    """取消后台导出：标记 cancel 并回收已产出（失败不影响前端流程）。"""
-    with _EXPORT_LOCK:
-        t = _EXPORT_TASKS.get(task_id)
-        if t is None:
-            raise HTTPException(404, "导出任务不存在：可能已完成或被回收")
-        if t["run_id"] != run_id:
-            raise HTTPException(404, "导出任务不属于该 run")
-        t["cancel"] = True
-        zip_path = t.get("zip_path")
-        _EXPORT_TASKS.pop(task_id, None)
-    if zip_path:
-        # zip 按任务唯一命名，取消删的是本任务自己的产物
-        Path(zip_path).unlink(missing_ok=True)
+async def export_cancel(request: Request, run_id: str, task_id: str) -> dict[str, Any]:
+    """取消后台导出。"""
+    try:
+        get_core_api(request).run.exports.cancel(run_id, task_id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
     return {"status": "cancelled"}
 
 
 @router.get("/{run_id}/export/{task_id}/download")
-async def export_download(run_id: str, task_id: str) -> Any:
-    """下载导出 zip；一次性——下载后回收注册表项并删除 zip。
-
-    zip 按任务唯一命名（见 _run_export_task 的 archive_name），只服务本次
-    导出的产物；流送完成后经 BackgroundTask 删除，避免同 run 多次导出在
-    export/ 下累积孤儿 zip。
-    """
-    with _EXPORT_LOCK:
-        t = _EXPORT_TASKS.get(task_id)
-        if t is None:
-            raise HTTPException(404, "导出任务不存在：可能已被回收或取消")
-        if t["run_id"] != run_id:
-            raise HTTPException(404, "导出任务不属于该 run")
-        if t["status"] != "done" or not t.get("zip_path"):
-            raise HTTPException(409, "导出尚未就绪，请等待完成或稍后重试")
-        zip_path = t["zip_path"]
-        result = t.get("result") or {}
-        _EXPORT_TASKS.pop(task_id, None)
+async def export_download(request: Request, run_id: str, task_id: str) -> Any:
+    """一次性下载，响应结束时回收 zip。"""
+    try:
+        zip_path, result = get_core_api(request).run.exports.take(run_id, task_id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ExportPendingError as exc:
+        raise HTTPException(409, str(exc)) from exc
     if not Path(zip_path).is_file():
         raise HTTPException(410, "导出产物已被回收，请重新导出")
     return FileResponse(

@@ -43,6 +43,7 @@ from workflow_controller.config.settings import (
     AppConfig,
     WatchdogConfig,
 )
+from workflow_controller.session.roster import SessionLookup
 
 if TYPE_CHECKING:
     from workflow_controller.core.orchestrator import Orchestrator
@@ -281,6 +282,7 @@ class ConfigAPI:
 
     def __init__(self, orchestrator: Orchestrator, config_path: Path) -> None:
         self._orch = orchestrator
+        self._sessions = SessionLookup.bind(orchestrator)
         self._config_path = config_path
 
     # ── 全局(web)config ────────────────────────────────────────────────────
@@ -625,7 +627,7 @@ class ConfigAPI:
         out: list[str] = []
         seen: set[str] = set()
         try:
-            for s in self._orch.pool.list_sessions():
+            for s in self._sessions.list_sessions():
                 cwd = getattr(getattr(s, "config", None), "cwd", "") or ""
                 if _is_traceback_fork_session(s) or not _is_persistent_project_dir(cwd):
                     continue

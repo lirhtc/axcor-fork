@@ -472,3 +472,26 @@ def test_architecture_tests_do_not_use_runtime_import_introspection() -> None:
             accesses.add(name)
         forbidden = (calls & forbidden_calls) | (accesses & forbidden_accesses)
         assert not forbidden, f"{path} must stay source-only: {sorted(forbidden)}"
+
+
+def test_application_uses_bound_session_operations() -> None:
+    """应用与插件只用绑定的会话操作，启动恢复在组合根接入池。"""
+    root = kernel_package_root()
+    for package in ("api", "plugin", "core/use_cases"):
+        for path in (root / package).rglob("*.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute):
+                    if node.attr == "pool":
+                        assert (
+                            path == root / "api/core_api.py" and ast.unparse(node.value) == "orch"
+                        )
+                    if ast.unparse(node.value) != "self":
+                        assert node.attr not in {"_conn", "_lock", "_processes"}, (
+                            path,
+                            node.lineno,
+                        )
+                if isinstance(node, ast.Import):
+                    assert all(alias.name != "sqlite3" for alias in node.names), path
+                if isinstance(node, ast.ImportFrom):
+                    assert node.module != "sqlite3", path

@@ -493,6 +493,8 @@ def _resolve_evaluator(
     evaluators: dict[str, Evaluator],
     evaluator_locks: dict[str, asyncio.Lock],
     auth_rotator: AuthRotator | None,
+    *,
+    default_runtime: str | None = None,
 ) -> Evaluator:
     if session_config.loop is None:
         return PassThroughEvaluator()
@@ -509,6 +511,7 @@ def _resolve_evaluator(
     if evaluator_name == "feedback":
         reviewer = session_config.reviewer
         fb_eval = FeedbackEvaluator(
+            default_runtime=default_runtime,
             model=reviewer.model if reviewer else None,
             provider_index=reviewer.provider_index if reviewer else None,
         )
@@ -519,6 +522,7 @@ def _resolve_evaluator(
     if session_config.loop.max_iterations > 0 and evaluator_name is None:
         reviewer = session_config.reviewer
         fb_eval = FeedbackEvaluator(
+            default_runtime=default_runtime,
             model=reviewer.model if reviewer else None,
             provider_index=reviewer.provider_index if reviewer else None,
         )

@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from workflow_controller.plugin.stages import completed_prefix, declared_stages
+from workflow_controller.session.roster import SessionLookup
 
 if TYPE_CHECKING:
     from workflow_controller.core.orchestrator import Orchestrator
@@ -50,7 +51,7 @@ class PipelineAPI:
     """流水线进度 API。"""
 
     def __init__(self, orchestrator: Orchestrator) -> None:
-        self._orch = orchestrator
+        self._sessions = SessionLookup.bind(orchestrator)
 
     @staticmethod
     def _stages_from(session: Session) -> list[dict[str, Any]]:
@@ -71,7 +72,7 @@ class PipelineAPI:
     def all_snapshots(self) -> dict[str, PipelineSnapshot]:
         """所有有 stages 声明的 session 的进度快照,keyed by session_id。"""
         result: dict[str, PipelineSnapshot] = {}
-        pool = self._orch.pool
+        pool = self._sessions
         for session in pool.list_sessions():
             stages = self._stages_from(session)
             if not stages:
@@ -118,7 +119,7 @@ class PipelineAPI:
 
     def _resolve_session(self, session_id: str | None) -> Session | None:
         """session_id 显式则取它;否则 RUNNING 优先,无则回退最近活跃。"""
-        pool = self._orch.pool
+        pool = self._sessions
         if session_id:
             return pool.get(session_id)
         from workflow_controller.session.session import SessionState

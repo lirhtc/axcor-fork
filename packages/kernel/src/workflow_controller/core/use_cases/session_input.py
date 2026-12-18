@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from workflow_controller.core.runs import RunKind, RunNotFoundError
+from workflow_controller.session.roster import SessionLookup
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -77,36 +78,67 @@ class SendMessage:
     """独立会话的发送编排，Run 成员另有恢复条件。"""
 
     policy: DirectWritePolicy
-    _orch: Orchestrator
+    sessions: SessionLookup
+    restore: Callable[[str], bool]
+    has_runtime: Callable[[str], bool]
+    pause: Callable[[str], Awaitable[bool]]
+    write: Callable[[str, str], Awaitable[None]]
+    resume: Callable[[str], Awaitable[None]]
 
     async def __call__(self, session_id: str, text: str) -> bool:
         """在会话锁内完成排空、写入和按需恢复，返回是否恢复。"""
         await self.policy.check(session_id)
-        session = self._orch.pool.get(session_id)
+        session = self.sessions.get(session_id)
         if session is None:
             # 同步 SQLite 读不上事件循环：经 Orchestrator 缝隙走线程池
             await asyncio.to_thread(
-                self._orch.restore_session_from_store,
+                self.restore,
                 session_id,
             )
-            session = self._orch.pool.get(session_id)
+            session = self.sessions.get(session_id)
         if session is None:
             raise ValueError(f"session not found: {session_id}")
         async with session.manual_prompt_guard():
             was_running = session.is_query_active
             # 运行中但没有活动查询的循环可能在等人工输入，只注入、不重启；
             # 只有已暂停会话挂着的 task 才是排空超时留下的残留。
-            leftover_runtime = session.state.value == "idle" and self._orch.has_running_runtime(
-                session_id
-            )
+            leftover_runtime = session.state.value == "idle" and self.has_runtime(session_id)
             if was_running or leftover_runtime:
-                drained = await self._orch.pause_session(session_id)
+                drained = await self.pause(session_id)
                 if not drained:
                     raise RuntimeError(
                         f"session {session_id} did not drain; prompt was not delivered"
                     )
-            await self._orch.inject_prompt(session_id, text)
+            await self.write(session_id, text)
             if was_running or session.state.value == "idle":
-                await self._orch.resume_session(session_id)
+                await self.resume(session_id)
                 return True
             return False
+
+
+def bind_session_input(
+    orchestrator: Orchestrator,
+) -> tuple[DirectWritePolicy, InjectPrompt, SendMessage]:
+    """惰性绑定同一个直写守卫与写入原语，保持恢复和取消顺序。"""
+    policy = DirectWritePolicy(
+        lambda sid: orchestrator.affiliation.resolve(sid),
+        lambda rid: orchestrator.run_store.get(rid),
+    )
+
+    async def write(sid: str, text: str) -> None:
+        """调用时取当前宿主原语。"""
+        await orchestrator.inject_prompt(sid, text)
+
+    return (
+        policy,
+        InjectPrompt(policy, write),
+        SendMessage(
+            policy,
+            SessionLookup.bind(orchestrator),
+            lambda sid: orchestrator.restore_session_from_store(sid),
+            lambda sid: orchestrator.has_running_runtime(sid),
+            lambda sid: orchestrator.pause_session(sid),
+            write,
+            lambda sid: orchestrator.resume_session(sid),
+        ),
+    )

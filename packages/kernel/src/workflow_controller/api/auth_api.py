@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 from workflow_controller.core.auth_rotator import (
     ProviderListChangedError as ProviderListChangedError,
 )
+from workflow_controller.session.roster import ProviderBindings
 
 if TYPE_CHECKING:
     from workflow_controller.core.auth_rotator import AuthRotator
@@ -39,12 +40,14 @@ class ProviderInUseError(ValueError):
     """A running session still uses the provider being deleted."""
 
 
-def _provider_shift_block_ids(pool: Any, provider_index: int, provider_count: int) -> list[str]:
+def _provider_shift_block_ids(
+    pool: ProviderBindings, provider_index: int, provider_count: int
+) -> list[str]:
     """引用被删 provider 移位区间的活跃/暂停会话 id 列表（删除拦截面）。"""
     return _find_blocking_session_ids(pool, set(range(provider_index, provider_count)))
 
 
-def _find_blocking_session_ids(pool: Any, changed_slots: set[int]) -> list[str]:
+def _find_blocking_session_ids(pool: ProviderBindings, changed_slots: set[int]) -> list[str]:
     """Find starting, active or paused sessions bound to changed provider slots."""
     from workflow_controller.session.session import SessionState
 
@@ -94,7 +97,7 @@ def _find_blocking_session_ids(pool: Any, changed_slots: set[int]) -> list[str]:
     return blocked_ids
 
 
-def _provider_inactive_sessions(pool: Any) -> list[Any]:
+def _provider_inactive_sessions(pool: ProviderBindings) -> list[Any]:
     """池内非活跃会话：硬终态，或无暂停标志的非活跃态（删除后清空绑定面）。"""
     from workflow_controller.session.session import SessionState
 
@@ -119,7 +122,7 @@ def _provider_inactive_sessions(pool: Any) -> list[Any]:
     return inactive
 
 
-async def _clear_provider_bindings(pool: Any, sessions: list[Any]) -> None:
+async def _clear_provider_bindings(pool: ProviderBindings, sessions: list[Any]) -> None:
     """清空所列会话的 provider 与 reviewer 绑定索引（置 None 并持久化）。"""
     for session in sessions:
         changed = False
@@ -140,6 +143,7 @@ class AuthAPI:
 
     def __init__(self, orchestrator: Orchestrator) -> None:
         self._orch = orchestrator
+        self._bindings = ProviderBindings.bind(orchestrator)
 
     def key_status(self) -> dict[str, Any]:
         """key 轮换状态载荷。"""
@@ -158,7 +162,7 @@ class AuthAPI:
         """
         rotator = self._require_rotator()
         changed = set(rotator.find_changed_provider_slots(keys))
-        blocked = _find_blocking_session_ids(self._orch.pool, changed) if changed else []
+        blocked = _find_blocking_session_ids(self._bindings, changed) if changed else []
         if blocked:
             raise ProviderInUseError(
                 f"以下会话正在使用变更的供应商：{', '.join(blocked)}。请先停止后再修改。"
@@ -188,7 +192,7 @@ class AuthAPI:
             return False
 
         blocked_ids = _provider_shift_block_ids(
-            self._orch.pool, provider_index, rotator.get_provider_count()
+            self._bindings, provider_index, rotator.get_provider_count()
         )
         if blocked_ids:
             raise ProviderInUseError(
@@ -200,14 +204,14 @@ class AuthAPI:
         # （stop() 不复位）不影响判定；IDLE 仅无暂停标志才算非活跃。
         # 409 阶段已保证活跃/暂停会话不引用被删项；其余会话清空绑定后，
         # 重启时走 _ensure_session_snapshots 的默认 provider 补绑。
-        inactive_sessions = _provider_inactive_sessions(self._orch.pool)
+        inactive_sessions = _provider_inactive_sessions(self._bindings)
 
         # rotator.delete_provider 内部读写 settings.conf（阻塞磁盘 I/O）。本方法
         # 被 auth_delete_key 路由 await，必须放线程池执行；直接同步调用会阻塞
         # 事件循环（SSE 流、其他会话 query、并发请求全部卡住）。
         if not await asyncio.to_thread(rotator.delete_provider, provider_index):
             return False
-        await _clear_provider_bindings(self._orch.pool, inactive_sessions)
+        await _clear_provider_bindings(self._bindings, inactive_sessions)
         return True
 
     def activate_provider(self, index: Any) -> dict[str, Any]:
@@ -274,7 +278,7 @@ class AuthAPI:
         keys = settings.get("api_keys")
         if keys is not None:
             changed = set(rotator.find_changed_provider_slots(keys))
-            blocked = _find_blocking_session_ids(self._orch.pool, changed) if changed else []
+            blocked = _find_blocking_session_ids(self._bindings, changed) if changed else []
             if blocked:
                 raise ProviderInUseError(
                     f"以下会话正在使用变更的供应商：{', '.join(blocked)}。请先停止后再修改。"

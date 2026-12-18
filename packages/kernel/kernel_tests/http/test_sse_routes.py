@@ -23,6 +23,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import anyio
+import pytest
+
+from workflow_controller.api.event_api import EventAPI
+from workflow_controller.api.subscription import EventSubscription
+from workflow_controller.store.event_router import EventStoreRouter
 
 
 class _FakeEventAPI:
@@ -214,3 +219,107 @@ def test_sse_routes_source_has_no_plugin_name_reflection_or_loop_private_access(
     assert "breather" not in source
     assert "_loops" not in source
     assert "_current_session" not in source
+
+
+async def _append_pair(router, label):
+    """在两张真实事件表各写一条可区分的记录。"""
+    from workflow_controller.session.events import Event, EventType
+
+    await router.store(Event.create("s", 0, EventType.LOG_MANUAL, {"label": label}))
+    event = Event.create("", 0, "run_tick", {"label": label})
+    event.run_id = "r"
+    await router.store_run_event(event)
+
+
+@pytest.mark.parametrize("mode", ["direct", "break", "slow", "empty"])
+async def test_subscription_boundary(tmp_path, mode):
+    """历史 Run 不回放，回放期间写入的两类增量只收到一次。"""
+    router = EventStoreRouter(tmp_path)
+    if mode != "empty":
+        await _append_pair(router, "old")
+    subscription = EventSubscription(EventAPI(router))
+    if mode == "direct":
+        assert [row async for row in subscription.poll()] == []
+    else:
+        async for row in subscription.replay():
+            assert row["data"]["label"] == "old"
+            if mode == "break":
+                break
+            await _append_pair(router, "new")
+    if mode != "slow":
+        await _append_pair(router, "new")
+    assert [(row["event_type"], row["data"]["label"]) async for row in subscription.poll()] == [
+        ("log_manual", "new"),
+        ("run_tick", "new"),
+    ]
+    assert [row async for row in subscription.poll()] == []
+
+
+async def test_slow_sse_replay_and_disconnect(tmp_path):
+    """真实 SSE 首帧之后写入，按主题筛选，断连不再推送。"""
+    from workflow_controller.api.http.routes.sse_routes import event_stream
+
+    router = EventStoreRouter(tmp_path)
+    await _append_pair(router, "old")
+    request = _FakeRequest()
+    request.app.state.api.event = EventAPI(router)
+    stream = event_stream(request, anyio.Event())
+    first = await anext(stream)
+    assert json.loads(first["data"])["data"]["label"] == "old"
+    await _append_pair(router, "new")
+    rows = [json.loads(frame["data"]) async for frame in stream if frame["event"] == "claude_event"]
+    assert [(row["event_type"], row["data"]["label"]) for row in rows] == [
+        ("log_manual", "new"),
+        ("run_tick", "new"),
+    ]
+    assert [row["run_id"] for row in rows if row["run_id"] == "r"] == ["r"]
+
+
+async def test_cancel_sse_after_first_frame(tmp_path):
+    """在断连检查中取消，生成器结束且不再查询增量。"""
+    import asyncio
+
+    from workflow_controller.api.http.routes.sse_routes import event_stream
+
+    router = EventStoreRouter(tmp_path)
+    await _append_pair(router, "old")
+    request = _FakeRequest()
+    request.app.state.api.event = EventAPI(router)
+    checking = asyncio.Event()
+
+    async def wait():
+        """让取消发生在首帧和增量之间。"""
+        checking.set()
+        await asyncio.Event().wait()
+
+    request.is_disconnected = wait
+    stream = event_stream(request, anyio.Event())
+    await anext(stream)
+    async with asyncio.timeout(3):
+        task = asyncio.create_task(anext(stream))
+        await checking.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    with pytest.raises(StopAsyncIteration):
+        await anext(stream)
+
+
+async def test_session_snapshot_failure_does_not_read_history(tmp_path, monkeypatch):
+    """会话快照失败后重新定位，Run 首次失败后重试且继续收取增量。"""
+    from unittest.mock import DEFAULT, Mock
+
+    router = EventStoreRouter(tmp_path)
+    await _append_pair(router, "old")
+    events = EventAPI(router)
+    snapshot = Mock(wraps=events.snapshot_cursor, side_effect=[OSError(), DEFAULT])
+    run_snapshot = Mock(wraps=events.snapshot_run_event_cursor, side_effect=[OSError(), DEFAULT])
+    monkeypatch.setattr(events, "snapshot_cursor", snapshot)
+    monkeypatch.setattr(events, "snapshot_run_event_cursor", run_snapshot)
+    subscription = EventSubscription(events)
+    assert [row async for row in subscription.replay()] == []
+    await _append_pair(router, "gap")
+    assert [row["event_type"] async for row in subscription.poll()] == ["run_tick"]
+    await _append_pair(router, "new")
+    assert [row["event_type"] async for row in subscription.poll()] == ["log_manual", "run_tick"]
+    assert snapshot.call_count == run_snapshot.call_count == 2

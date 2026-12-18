@@ -56,6 +56,7 @@ class Session(SessionControl):
         config: SessionConfig | None = None,
     ) -> None:
         super().__init__(session_id or uuid4().hex[:12])
+        self.default_runtime: str | None = None
         self.name: str = name
         self.role: str = role
         self.config: SessionConfig = config or SessionConfig(name=name, role=role)
@@ -327,7 +328,7 @@ class Session(SessionControl):
         should_resume = self._resume_next or (iteration > 1 and self.native_session_id is not None)
         resume_id = self.native_session_id if should_resume else None
         return create_driver(
-            getattr(self.config, "runtime", None),
+            getattr(self.config, "runtime", None) or self.default_runtime,
             cli_wrapper=getattr(self.config, "cli_wrapper", ""),
             permission_mode=getattr(self.config, "permission_mode", "bypassPermissions"),
             resume=resume_id,
@@ -365,10 +366,12 @@ class Session(SessionControl):
             return
         from workflow_controller.driver.factory import resolve_runtime
 
-        runtime = resolve_runtime(getattr(self.config, "runtime", None))
+        runtime = resolve_runtime(
+            getattr(self.config, "runtime", None), default=self.default_runtime
+        )
         provider_index = self._auth_rotator.resolve_available_provider(
             self.config.provider_index,
-            runtime=getattr(self.config, "runtime", None),
+            runtime=getattr(self.config, "runtime", None) or self.default_runtime,
             recorded_home=self.config.codex_subscription_home,
         )
         if provider_index is None:
