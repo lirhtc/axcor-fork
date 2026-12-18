@@ -879,6 +879,33 @@ class TestShutdown:
         assert env.factory.driver.finished.wait(timeout=5)
 
 
+async def test_stop_read_overlaps_interrupted_task_exit(tmp_path, monkeypatch):
+    """读库返回前取消任务已退场，不重复停止成员或残留启动拦截。"""
+    env = RecoveryEnv(tmp_path, ResumingFactory())
+    coord = env.coord
+    rid = await env.start_run()
+    await _until(lambda: _run_armed(env, rid), "成员未挂靠")
+    task = coord.get_run_task(rid)
+    get = coord.get_run
+
+    async def interrupted_read(run_id):
+        """第一次组控读取时让原决策任务完整退场。"""
+        monkeypatch.setattr(coord, "get_run", get)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return await get(run_id)
+
+    monkeypatch.setattr(coord, "get_run", interrupted_read)
+    try:
+        async with asyncio.timeout(5):
+            assert (await coord.stop_run(rid)).status == RunStatus.STOPPED
+        assert rid not in coord._stop_marked and coord.get_run_task(rid) is None
+        assert env.so.stopped == await env.store.list_session_ids(rid)
+    finally:
+        await coord.shutdown()
+
+
 @pytest.mark.parametrize("winner", [RunStatus.COMPLETED, RunStatus.FAILED])
 @pytest.mark.parametrize("before_write", [False, True])
 async def test_stop_preserves_terminal_racing_interruption(

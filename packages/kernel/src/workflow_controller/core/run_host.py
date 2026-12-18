@@ -494,7 +494,7 @@ class RunHost:
                     raise ValueError(f"session {session_id} 无可续的持久记录")
             if self._discarded_member and self._discarded_member(session_id):
                 raise ValueError(f"session {session_id} 的工作区已废弃")
-            await self._apply_restart_policy(session_id, policy, spec_override)
+            await self._apply_restart_policy(run_id, session_id, policy, spec_override)
             if context_override is not None:
                 # 同 Start 路口径：行 + 缓存同写（RestartSession 的换代 context）
                 await self._affiliation.set_context(session_id, context_override)
@@ -516,6 +516,7 @@ class RunHost:
 
     async def _apply_restart_policy(
         self,
+        run_id: str,
         session_id: str,
         policy: RestartPolicy,
         spec_override: SessionSpec | None,
@@ -538,14 +539,16 @@ class RunHost:
                 # 字段派生归 SessionSpec；宿主注入键剔除是挂靠缝保护
                 # （session.config.run_id 越权改写会污染归属判定），沿用 Start 侧注入值；
                 # loop payload 同样注入无人值守默认
-                await self._orch.apply_session_overrides(
-                    session_id,
-                    {
-                        k: RunHost._unattended_loop(v) if k == "loop" else v
-                        for k, v in spec_override.refresh_overrides().items()
-                        if k not in _HOST_INJECTED_CONFIG
-                    },
-                )
+                overrides = {
+                    k: RunHost._unattended_loop(v) if k == "loop" else v
+                    for k, v in spec_override.refresh_overrides().items()
+                    if k not in _HOST_INJECTED_CONFIG
+                }
+                if self._workspace_attempt is not None:
+                    overrides["workspace_attempt"] = self._workspace_attempt(
+                        run_id, overrides["cwd"]
+                    )
+                await self._orch.apply_session_overrides(session_id, overrides)
             await self._orch.restart_session(session_id)
 
     def _build_config(self, run_id: str, spec: SessionSpec, role: str) -> SessionConfig:

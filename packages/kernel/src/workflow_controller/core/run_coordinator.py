@@ -251,8 +251,18 @@ class _GroupControlEngine:
     async def stop_run(self, run_id: str) -> RunRecord:
         """终态控制：受理即取得终态裁决权；run 任务收尾轮后统一走终态序列。"""
         coord = self._coord
+        previous = coord.get_runtime(run_id)
         run = await self._gated_run(run_id)
         rt = coord.get_runtime(run_id)
+        if (
+            previous is not None
+            and previous is not rt
+            and previous.interruption_cleanup is not None
+        ):
+            # 读库时原任务已清理并退场，不再拦截下一次启动，也不干预新实例。
+            if rt is not None:
+                return await coord.get_run(run_id)
+            return await coord.finish_run(run_id, RunStatus.STOPPED)
         if run.status in TERMINAL_STATUSES:
             if rt is not None and rt.interruption_cleanup is not None:
                 await coord.join_interruption(rt)

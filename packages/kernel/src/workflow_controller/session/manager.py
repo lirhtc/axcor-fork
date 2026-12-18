@@ -375,8 +375,10 @@ def _ghost_session_from_entry(
     if isinstance(cfg_raw, dict):
         active_seconds = float(cfg_raw.pop("active_seconds", 0) or 0)
     config = SessionConfig(**cfg_raw)
-    match cfg_raw.get("workspace_attempt"):
-        case [str(scope_id), int(epoch)] if config.run_id and scope_id and epoch > 0:
+    match cfg_raw:
+        case {"workspace_attempt": [str(scope_id), int(epoch)]} if (
+            config.run_id and scope_id and epoch > 0
+        ):
             config.workspace_attempt = (scope_id, epoch)
     session = Session(
         session_id=entry["id"],

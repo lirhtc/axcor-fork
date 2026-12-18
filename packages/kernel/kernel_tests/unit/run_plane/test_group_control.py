@@ -1144,6 +1144,8 @@ class TestRestart:
                 config_overrides={
                     "run_id": "other-run",
                     "role": "rogue",
+                    "workspace_attempt": ("foreign", 1),
+                    "_workspace_attempt": ("other", 2),
                     "criteria": {"task_goal": "g2"},
                 },
             ),
@@ -1153,7 +1155,26 @@ class TestRestart:
         assert applied["criteria"] == {"task_goal": "g2"}  # 普通载荷不静默丢弃
         # run_id/role 不入部分更新：session 沿用 Start 侧注入值
         assert "run_id" not in applied and "role" not in applied
+        assert "_workspace_attempt" not in applied and applied.get("workspace_attempt") is None
         await h.coord.stop_run(run_id)
+
+    async def test_fresh_restart_binds_the_actual_new_directory(self, tmp_path):
+        """换目录重启须由宿主按最终目录核实代次，不采信驱动声明。"""
+        h, rid, sid = await _paused_restart_env(tmp_path)
+        host = h.coord._host
+        host._workspace_attempt = lambda run, cwd: (
+            ("new", 3) if (run, cwd) == (rid, "/moved") else None
+        )
+        spec = SessionSpec(
+            name="n-slow",
+            prompt="retry",
+            cwd="/previous",
+            config_overrides={"cwd": "/moved", "workspace_attempt": ("fake", 1)},
+        )
+        h.restart_member_fresh(rid, sid, spec)
+        await h.eventually(lambda: h.so.restarted == [sid])
+        assert h.so.overridden[0][1]["workspace_attempt"] == ("new", 3)
+        await h.coord.stop_run(rid)
 
     async def test_restart_session_loop_injects_unattended_default(self, tmp_path):
         """restart 局部更新的 loop 载荷同款注入：question_detect=None 填 False。"""
