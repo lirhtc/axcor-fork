@@ -1138,22 +1138,20 @@ class WorkspaceManager:
             self._gates[scope_id] = gate
         await self._tree.set_gate_state(scope_id, ScopeGateState.QUIESCING)
         gate.begin_quiescing()
-        outcome = await gate.quiesce(
-            lambda: self._drain_background_writers(scope_id),
-            parent_blocked_on_result=False,
-        )
-        if outcome is not QuiesceOutcome.QUIESCED:
-            if gate.state is not GateState.RUNNING:
-                gate.resume_running()
-            await self._tree.set_gate_state(scope_id, ScopeGateState.RUNNING)
-            raise ScopeQuiesceFailedError(
-                f"作用域闸门未能静止，操作未执行：{scope_id}（{outcome.value}）"
-            )
-        await self._tree.set_gate_state(scope_id, ScopeGateState.QUIESCED)
         try:
+            outcome = await gate.quiesce(
+                lambda: self._drain_background_writers(scope_id),
+                parent_blocked_on_result=False,
+            )
+            if outcome is not QuiesceOutcome.QUIESCED:
+                raise ScopeQuiesceFailedError(
+                    f"作用域闸门未能静止，操作未执行：{scope_id}（{outcome.value}）"
+                )
+            await self._tree.set_gate_state(scope_id, ScopeGateState.QUIESCED)
             yield
         finally:
-            gate.resume_running()
+            if gate.state is not GateState.RUNNING:
+                gate.resume_running()
             await self._tree.set_gate_state(scope_id, ScopeGateState.RUNNING)
 
     async def _drain_background_writers(self, scope_id: str) -> None:

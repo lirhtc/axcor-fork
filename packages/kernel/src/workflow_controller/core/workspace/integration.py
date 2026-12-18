@@ -23,7 +23,7 @@
 保留者换序重放也经本模块：回退链先在对象库内构造完成、再一次性
 推进根引用与根检出，失败时引用不动。
 
-git 子进程的环境、公共参数与启停取自私有仓模块（``repository.py``）的
+git 子进程的环境、公共参数与启停取自Git 适配器（``git_adapter.py``）的
 公共封装，本模块只把子进程失败转成集成错误。
 """
 
@@ -46,13 +46,14 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from workflow_controller.core.workspace.oplog import CommitFacts, operation_marker
-from workflow_controller.core.workspace.repository import (
+from workflow_controller.core.workspace.git_adapter import (
     ROOT_INTEGRATION_REF,
     WorkspaceRepositoryError,
+    communicate_git,
     run_git,
     start_git,
 )
+from workflow_controller.core.workspace.oplog import CommitFacts, operation_marker
 
 if TYPE_CHECKING:
     import asyncio
@@ -241,7 +242,7 @@ class IntegrationCoordinator:
     async def is_ancestor(self, ancestor: str, descendant: str) -> bool:
         """谱系判定：ancestor 是否为 descendant 的祖先（含相等）。"""
         proc = await self._start_repo_git(["merge-base", "--is-ancestor", ancestor, descendant])
-        await proc.communicate()
+        await communicate_git(proc)
         if proc.returncode == 0:
             return True
         if proc.returncode == 1:
@@ -255,7 +256,7 @@ class IntegrationCoordinator:
         proc = await self._start_repo_git(
             ["rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}"]
         )
-        await proc.communicate()
+        await communicate_git(proc)
         return proc.returncode == 0
 
     async def read_commit_facts(self, commit: str) -> CommitFacts | None:
@@ -433,7 +434,7 @@ class IntegrationCoordinator:
                 theirs,
             ]
         )
-        stdout_bytes, _ = await proc.communicate()
+        stdout_bytes, _ = await communicate_git(proc)
         stdout = stdout_bytes.decode("utf-8", "surrogateescape")
         if proc.returncode not in (0, 1):
             raise IntegrationCoordinatorError(
