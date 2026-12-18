@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -354,3 +355,61 @@ async def test_prepare_failure_cleans_created_branch_for_same_key_retry(
     (Path(prepared.workspace_path) / "design" / "a.md").write_text("from-a\n", encoding="utf-8")
     assert isinstance(await orchestrator.integrate("node-a"), ScopeIntegrated)
     assert (root / "design" / "a.md").read_text(encoding="utf-8") == "from-a\n"
+
+
+async def test_writer_drain_is_local_and_late_sibling_uses_new_head(tmp_path: Path) -> None:
+    """A 排空时 B 能提交，A 集成后才建区的 C 以新头为基线。"""
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def drain(scope_id: str) -> None:
+        """仅挂住 A 的后台写入。"""
+        if scope_id == "a":
+            entered.set()
+            await release.wait()
+
+    root, _, manager = build_workspace(tmp_path, drain_background_writers=drain)
+    driver = FakeOrchestrator(manager)
+    await driver.bootstrap_root()
+    a = Path((await driver.prepare("a")).workspace_path)
+    b = Path((await driver.prepare("b")).workspace_path)
+    (a / "a.txt").write_text("a")
+    (b / "b.txt").write_text("b")
+    async with asyncio.timeout(20):
+        pending = asyncio.create_task(driver.integrate("a"))
+        await entered.wait()
+        try:
+            head, branch = await manager.commit_scope_terminal("b")
+            assert not pending.done()
+        finally:
+            release.set()
+        integrated = await pending
+    late = await driver.prepare("c")
+    assert late.integration_base_commit == integrated.new_parent_head
+    assert (Path(late.workspace_path) / "a.txt").read_text() == "a"
+    assert not (b / "a.txt").exists()
+    assert not (root / "b.txt").exists()
+    assert (await manager.get_scope("b")).workspace_ref == f"{b}|{branch}"
+    assert run_git(["rev-parse", "HEAD"], b).strip() == head
+
+
+async def test_cancelled_drain_can_retry_on_same_scope(tmp_path: Path) -> None:
+    """取消排空后原作用域可再次进入闸门。"""
+    entered = asyncio.Event()
+
+    async def drain(scope_id: str) -> None:
+        """仅首次进入写者闸门时等待取消。"""
+        if scope_id == "a" and not entered.is_set():
+            entered.set()
+            await asyncio.Event().wait()
+
+    _, _, manager = build_workspace(tmp_path, drain_background_writers=drain)
+    driver = FakeOrchestrator(manager)
+    await driver.bootstrap_root()
+    await driver.prepare("a")
+    task = asyncio.create_task(manager.commit_scope_terminal("a"))
+    await asyncio.wait_for(entered.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert (await manager.get_scope("a")).gate_state.value == "running"
+    await manager.commit_scope_terminal("a")

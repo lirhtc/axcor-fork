@@ -1318,3 +1318,32 @@ class TestWorkflowSessionRedirect:
         await api.pause(solo.id)  # 隐式 run 成员零改动直通
         assert h.so.paused == [solo.id]
         assert implicit_run
+
+
+async def test_two_members_keep_individual_pause_across_group_controls(tmp_path):
+    """组恢复只拉起因组暂停而挂起的成员，定向回执与终态清扫各一次。"""
+    driver = RecordingDriver([StartSession(_spec(name)) for name in ("a-slow", "b-slow")])
+    h = GroupHarness(tmp_path, FakeFactory("fake@1", driver))
+    run_id = await h.start(max_parallel=2)
+    await h.eventually(lambda: len(driver.activated) == 2)
+    a, b = (h.session_by_name(name).id for name in ("a-slow", "b-slow"))
+    await h.coord.pause_run_session(run_id, a)
+    await h.coord.pause_run(run_id)
+    assert {m.session_id: m.paused_by for m in await h.store.list_run_sessions(run_id)} == {
+        a: "user",
+        b: "run",
+    }
+    await h.coord.resume_run(run_id)
+    assert h.so.resumed == [b]
+    assert await h.coord.send_run_session(run_id, a, "continue")
+    await h.eventually(lambda: len(driver.session_controls) == 3)
+    await h.coord.stop_run(run_id)
+    assert h.so.injected == [(a, "continue")]
+    assert h.so.resumed == [b, a]
+    assert sorted(h.so.stopped) == sorted([a, b])
+    assert [(m.session_id, m.operation) for m in driver.session_controls] == [
+        (a, "pause"),
+        (a, "inject"),
+        (a, "resume"),
+    ]
+    assert [control.kind for control in driver.controls] == ["paused", "resumed", "stopped"]
