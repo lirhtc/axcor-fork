@@ -150,6 +150,19 @@ class SessionConfig(BaseModel):
     run_id: str | None = None
     labels: dict[str, str] = {}
 
+    # 仅宿主绑定，外部配置、JSON Schema 和插件覆盖项都不能声明工作区代次。
+    _workspace_attempt: tuple[str, int] | None = None
+
+    @property
+    def workspace_attempt(self) -> tuple[str, int] | None:
+        """成员出生时实际占用的作用域与代次。"""
+        return self._workspace_attempt
+
+    @workspace_attempt.setter
+    def workspace_attempt(self, value: tuple[str, int] | None) -> None:
+        """宿主在入池前绑定或从会话记录恢复。"""
+        self._workspace_attempt = value
+
 
 class HookServerConfig(BaseModel):
     """Hook Server 配置；端口不属于 YAML，由 CLI 启动参数提供。"""

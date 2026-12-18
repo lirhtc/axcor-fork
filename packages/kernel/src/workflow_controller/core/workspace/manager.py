@@ -553,6 +553,8 @@ class WorkspaceManager:
                 "scope_id": request.scope_key,
                 "parent_scope_id": parent.scope_id,
                 "branch": self._repository.scope_branch_for(workspace_scope_key),
+                "workspace_epoch": epoch,
+                "previous_workspace_ref": existing.workspace_ref if existing else None,
             },
         )
         workspace = await self._create_workspace_guarded(
@@ -1136,9 +1138,9 @@ class WorkspaceManager:
         if gate is None:
             gate = ScopeGate()
             self._gates[scope_id] = gate
-        await self._tree.set_gate_state(scope_id, ScopeGateState.QUIESCING)
         gate.begin_quiescing()
         try:
+            await self._tree.set_gate_state(scope_id, ScopeGateState.QUIESCING)
             outcome = await gate.quiesce(
                 lambda: self._drain_background_writers(scope_id),
                 parent_blocked_on_result=False,

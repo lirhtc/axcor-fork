@@ -45,6 +45,9 @@ class SessionPool:
     def _roster_fields(session: Session) -> dict[str, Any]:
         """sessions 表行字段（键为 sessions 表列名）。"""
         fls = session.final_loop_status.value if session.final_loop_status else None
+        config = {**session.config.model_dump(), "active_seconds": session.active_seconds}
+        if session.config.workspace_attempt is not None:
+            config["workspace_attempt"] = session.config.workspace_attempt
         return {
             "id": session.id,
             "name": session.name,
@@ -53,11 +56,8 @@ class SessionPool:
             "loop_status": session.loop_status,
             "stop_reason": session.stop_reason,
             "loop_hold": session.loop_hold,
-            # config_json 附带运行时长记账（非 SessionConfig 字段，恢复时读出）
-            "config_json": json.dumps(
-                {**session.config.model_dump(), "active_seconds": session.active_seconds},
-                default=str,
-            ),
+            # 运行时长与成员代次随原行保存，不进入客户端配置。
+            "config_json": json.dumps(config, default=str),
             "native_session_id": session.native_session_id,
             "created_at": session.created_at.isoformat(),
             "last_activity": session.last_activity.isoformat(),
@@ -375,6 +375,9 @@ def _ghost_session_from_entry(
     if isinstance(cfg_raw, dict):
         active_seconds = float(cfg_raw.pop("active_seconds", 0) or 0)
     config = SessionConfig(**cfg_raw)
+    match cfg_raw.get("workspace_attempt"):
+        case [str(scope_id), int(epoch)] if config.run_id and scope_id and epoch > 0:
+            config.workspace_attempt = (scope_id, epoch)
     session = Session(
         session_id=entry["id"],
         name=entry["name"],

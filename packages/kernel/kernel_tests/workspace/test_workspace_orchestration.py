@@ -413,3 +413,35 @@ async def test_cancelled_drain_can_retry_on_same_scope(tmp_path: Path) -> None:
         await task
     assert (await manager.get_scope("a")).gate_state.value == "running"
     await manager.commit_scope_terminal("a")
+
+
+async def test_competing_writer_does_not_change_held_gate(tmp_path, monkeypatch):
+    """重复进入同一闸门失败时不能改变持有者已经静止的状态。"""
+    from workflow_controller.core.workspace.gate import ScopeGateError
+    from workflow_controller.core.workspace.integration import IntegrationCoordinator
+
+    _, _, manager = build_workspace(tmp_path)
+    driver = FakeOrchestrator(manager)
+    await driver.bootstrap_root()
+    await driver.prepare("a")
+    entered, release = asyncio.Event(), asyncio.Event()
+    commit = IntegrationCoordinator.commit_pending_state
+
+    async def hold(self, *args, **kwargs):
+        """在同一写者闸门内等待第二个请求。"""
+        entered.set()
+        await release.wait()
+        return await commit(self, *args, **kwargs)
+
+    monkeypatch.setattr(IntegrationCoordinator, "commit_pending_state", hold)
+    async with asyncio.timeout(10):
+        first = asyncio.create_task(manager.commit_scope_terminal("a"))
+        await entered.wait()
+        try:
+            with pytest.raises(ScopeGateError):
+                await manager.commit_scope_terminal("a")
+            assert (await manager.get_scope("a")).gate_state.value == "quiesced"
+        finally:
+            release.set()
+            await first
+    assert (await manager.get_scope("a")).gate_state.value == "running"

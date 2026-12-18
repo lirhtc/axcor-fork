@@ -1318,3 +1318,127 @@ async def test_interruption_waits_for_tree_close(tmp_path, monkeypatch, shutdown
     finally:
         release.set()
         await coord.shutdown()
+
+
+@pytest.mark.parametrize("reuse", ["new_path", "same_path", "other_scope"])
+async def test_workspace_generation_survives_reboot_and_directory_reuse(
+    tmp_path, monkeypatch, reuse
+):
+    """真实成员换代后旧断点不可恢复，活动路径复用和重启都保护新成员。"""
+    from workflow_controller.core.runs import MemberResumeDeniedError
+    from workflow_controller.core.workspace.actions import (
+        AbandonScope as Drop,
+    )
+    from workflow_controller.core.workspace.actions import (
+        PrepareScopeWorkspace as Prepare,
+    )
+    from workflow_controller.core.workspace.actions import (
+        ScopeWorkspaceSpec,
+    )
+    from workflow_controller.core.workspace.scope_tree import ScopeKind, ScopeState
+    from workflow_controller.plugin.run_driver import SessionSpec, StartSession
+
+    from ._runtime_helpers import BlockingLoop
+    from .test_run_recovery import _boot_orch
+
+    async def boot():
+        """每次换宿主重新读同一份会话、归属、Run 和工作区。"""
+        orch = _boot_orch(tmp_path)
+        monkeypatch.setattr(orch, "_new_loop", lambda _: BlockingLoop(mark_running=True))
+        await orch.start()
+        await orch.affiliation.recover_at_boot(orch.pool)
+        coord = RunCoordinator(
+            orchestrator=orch,
+            run_store=orch.run_store,
+            bus=orch.bus,
+            driver_factories={"probe@1": SimpleFactory(ProbeDriver(lambda _: []))},
+            affiliation=orch.affiliation,
+        )
+        orch.register_shutdown_step(coord.shutdown)
+        await coord.recover_at_boot()
+        return orch, coord
+
+    root = tmp_path / "root"
+    root.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(root)
+    program = tmp_path / "wf.txt"
+    program.write_text("probe")
+    orch, coord = await boot()
+    try:
+        run = await coord.start_run(
+            RunConfig(format="probe@1", work_dir=str(root), max_parallel=1), program
+        )
+        rid = run.run_id
+        rt = coord.get_runtime(rid)
+        tree = await coord._ensure_workspace_tree(rt, WorkspaceTreeConfig(root_dir=str(root)))
+        fixed = None if reuse == "new_path" else tree.repository.tree_dir / "fixed"
+
+        async def start(key, name):
+            """在实际作用域中经 RunHost 出生成员，使用别名和尾斜杠。"""
+            ready = await tree.manager.prepare_scope_workspace(
+                Prepare(
+                    tree.root_scope_id,
+                    key,
+                    ScopeWorkspaceSpec(ScopeKind.MAIN_WRITER, owner_ref="a"),
+                    name,
+                    workspace_dir=fixed,
+                )
+            )
+            path = Path(ready.workspace_path)
+            cwd = str(alias / path.relative_to(root.resolve())) + "/"
+            await coord._dispatch(
+                rt, StartSession(SessionSpec(name, "prompt", cwd), context="node=a")
+            )
+            await coord.drain_run_session_births(rid, 5)
+            session = orch.pool.get_by_name(name)
+            assert session is not None and orch.has_running_runtime(session.id)
+            return session.id, path, cwd
+
+        old, path, cwd = await start("a", "old")
+        await coord.pause_run(rid)
+        await tree.manager.abandon_scope(Drop("a", 1, "drop"))
+        assert tree.scope_tree.is_discarded_workspace(cwd)
+        assert not tree.scope_tree.is_discarded_workspace(
+            str(tree.repository.workspaces_dir / "missing")
+        )
+        assert coord._admission.admit(rt) and coord._all_sessions_terminal(rt)
+        key = "b" if reuse == "other_scope" else "a"
+        await coord.resume_run(rid)
+        assert not orch.has_running_runtime(old)
+        new, new_path, _ = await start(key, "new")
+        assert tree.scope_tree.is_discarded_workspace(str(path)) == (reuse == "new_path")
+        assert not tree.scope_tree.is_discarded_workspace(str(new_path))
+        (new_path / "owned").write_text("keep")
+        await coord.pause_run(rid)
+        await tree.scope_tree.set_state(key, ScopeState.AWAITING_INTEGRATION)
+        assert not coord.session_is_resumable(old) and coord.session_is_terminal(old)
+        assert coord.session_is_resumable(new) and not coord.session_is_terminal(new)
+        assert not coord._admission.admit(rt)
+        # 模拟换代前的组暂停记录仍在，重启时不能只按路径或暂停标记续跑。
+        await coord.set_session_paused_by(rid, old, "run")
+    finally:
+        await orch.shutdown()
+
+    orch, coord = await boot()
+    try:
+        assert (new_path / "owned").read_text() == "keep"
+        rt = coord.get_runtime(rid)
+        assert rt is not None
+        assert not coord.session_is_resumable(old) and coord.session_is_terminal(old)
+        assert coord.session_is_resumable(new) and not coord.session_is_terminal(new)
+        assert coord._workspace_trees[rid].scope_tree.is_discarded_workspace(cwd) == (
+            reuse == "new_path"
+        )
+        restored = orch.pool.get(new).config
+        assert restored.workspace_attempt == (key, 1 if key == "b" else 2)
+        assert "workspace_attempt" not in restored.model_dump()
+        assert "workspace_attempt" not in restored.model_json_schema()["properties"]
+        await coord.resume_run(rid)
+        assert not orch.has_running_runtime(old) and orch.has_running_runtime(new)
+        with pytest.raises(MemberResumeDeniedError):
+            await coord.resume_run_session(rid, old)
+        await coord.stop_run_session(rid, new)
+        assert coord._admission.admit(rt) and coord._all_sessions_terminal(rt)
+    finally:
+        await orch.shutdown()

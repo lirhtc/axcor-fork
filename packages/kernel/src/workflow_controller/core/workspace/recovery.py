@@ -133,16 +133,29 @@ async def rebuild_workspace_tree(
         scope_branches=_scope_branches(records),
         report=report,
     )
+    for scope_id, epoch, ref in await oplog.retired_workspaces():
+        scope_tree.remember_retired(scope_id, epoch, ref)
     report.root_epoch = scope_tree.current_root_epoch
     # 核对可能改动行（补账、后代废弃），盘上核验与降级判定取核对后的账
     settled = await scope_tree.list_all_scopes()
+    occupied = {
+        path.resolve()
+        for record in settled
+        if record.state not in _RECLAIMED_STATES
+        and (path := _workspace_location(record)[0]) is not None
+    }
     for record in settled:
         if record.scope_kind is ScopeKind.ROOT:
             continue
         path, branch = _workspace_location(record)
         if record.state in _LIVE_STATES:
             await _verify_live_workspace(repository, record, path, branch)
-        elif record.state in _RECLAIMED_STATES and path is not None and path.exists():
+        elif (
+            record.state in _RECLAIMED_STATES
+            and path is not None
+            and path.resolve() not in occupied
+            and path.exists()
+        ):
             await integration.release_worktree(path)
     await _restore_runtime_registries(manager, checkpoints, ledger.root_scope_id, settled, report)
     return report

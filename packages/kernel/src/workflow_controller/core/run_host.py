@@ -63,7 +63,7 @@ _RESERVED_OVERRIDES = frozenset(
     {"reviewer", "reviewer_profile"}
 )  # reviewer 面不进 config_overrides 透传（显式拒绝）
 _HOST_INJECTED_CONFIG = frozenset(
-    {"run_id", "role"}
+    {"run_id", "role", "workspace_attempt", "_workspace_attempt"}
 )  # 宿主注入字段：Start 侧组装后回填，Restart 侧部分更新前剔除
 
 
@@ -88,7 +88,12 @@ class RunHost:
         notifier: Callable[[str, RunNotification], None],
         run_root: Callable[[str], Path],
         bus: EventBus,
+        *,
+        workspace_attempt: Callable[[str, str], tuple[str, int] | None] | None = None,
+        discarded_member: Callable[[str], bool] | None = None,
     ) -> None:
+        self._workspace_attempt = workspace_attempt
+        self._discarded_member = discarded_member
         self._orch = orchestrator
         self._run_store = run_store
         self._affiliation = affiliation
@@ -221,10 +226,12 @@ class RunHost:
         """按驱动策略释放已结束成员的内存副本。"""
         self._orch.discard_terminal_session(session_id)
 
-    def session_work_dir(self, session_id: str) -> str | None:
-        """工作区回滚时只取成员的执行目录，缺失成员没有目录。"""
+    def member_workspace(self, session_id: str) -> tuple[str, tuple[str, int] | None] | None:
+        """提供成员目录和出生代次，兼容没有代次信息的历史会话。"""
         session = self._orch.pool.get(session_id)
-        return session.config.cwd if session is not None else None
+        if session is None:
+            return None
+        return session.config.cwd, getattr(session.config, "workspace_attempt", None)
 
     def get_session_facts(self, session_id: str) -> SessionFacts | None:
         """读取成员状态快照。"""
@@ -485,6 +492,8 @@ class RunHost:
                 )
                 if not self.is_resumable(session_id):
                     raise ValueError(f"session {session_id} 无可续的持久记录")
+            if self._discarded_member and self._discarded_member(session_id):
+                raise ValueError(f"session {session_id} 的工作区已废弃")
             await self._apply_restart_policy(session_id, policy, spec_override)
             if context_override is not None:
                 # 同 Start 路口径：行 + 缓存同写（RestartSession 的换代 context）
@@ -560,7 +569,10 @@ class RunHost:
             run_id=run_id,
             role=role,
         )
-        return SessionConfig(**fields)
+        config = SessionConfig(**fields)
+        if self._workspace_attempt is not None:
+            config.workspace_attempt = self._workspace_attempt(run_id, config.cwd)
+        return config
 
     async def _handle_spawn_failure(
         self,

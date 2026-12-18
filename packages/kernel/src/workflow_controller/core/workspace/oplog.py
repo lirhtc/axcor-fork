@@ -257,6 +257,22 @@ class SagaOplog:
         await self._load_on_demand()
         return self._operations.get(client_op_id)
 
+    async def retired_workspaces(self) -> list[tuple[str, int, str]]:
+        """同键重建覆盖记录前，建区意图保存了已废弃的上一代引用。"""
+        await self._load_on_demand()
+        retired = []
+        for op in self._operations.values():
+            if op.op_kind != "prepare_scope_workspace" or op.phase is not OperationPhase.COMMITTED:
+                continue
+            match op.metadata:
+                case {
+                    "scope_id": str(scope),
+                    "workspace_epoch": int(epoch),
+                    "previous_workspace_ref": str(ref),
+                } if epoch > 1:
+                    retired.append((scope, epoch - 1, ref))
+        return retired
+
     async def pending_operations(self) -> list[SagaOperation]:
         """列出未收尾操作（意图或已写阶段），建账序。"""
         await self._load_on_demand()

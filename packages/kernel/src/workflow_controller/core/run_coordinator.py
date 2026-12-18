@@ -605,6 +605,8 @@ class RunCoordinator:
             self._notify,
             self.run_data_root,
             bus,
+            workspace_attempt=self._workspace_attempt,
+            discarded_member=self._discarded_member,
         )
         self._group_control = _GroupControlEngine(self)
         self._admission = _AdmissionGate(self)
@@ -1039,6 +1041,11 @@ class RunCoordinator:
         if config is not None and run.run_id not in self._runtimes:
             raise ValueError(f"run {run.run_id} 工作区尚未恢复")
 
+    def _workspace_attempt(self, run_id: str, cwd: str) -> tuple[str, int] | None:
+        """新成员只能绑定本 Run 当前活动的工作区。"""
+        tree = self._workspace_trees.get(run_id)
+        return tree.scope_tree.workspace_attempt(cwd) if tree else None
+
     def _discarded_member(self, session_id: str) -> bool:
         """暂停断点可复用还要求本代工作区没有被回滚废弃。"""
         if not self._workspace_trees:
@@ -1049,8 +1056,13 @@ class RunCoordinator:
         tree = self._workspace_trees.get(affiliation.run_id)
         if tree is None:
             return False
-        cwd = self._host.session_work_dir(session_id)
-        return bool(cwd and tree.scope_tree.is_discarded_workspace(cwd))
+        member = self._host.member_workspace(session_id)
+        if member is None:
+            return False
+        cwd, attempt = member
+        return tree.scope_tree.is_discarded_workspace(
+            cwd, attempt=attempt, owner_ref=_rc_helpers.node_id_of_context(affiliation.context)
+        )
 
     def session_is_resumable(self, session_id: str) -> bool:
         """成员是否可恢复。"""
