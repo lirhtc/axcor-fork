@@ -877,3 +877,58 @@ class TestShutdown:
             await task
         env.factory.driver.release.set()
         assert env.factory.driver.finished.wait(timeout=5)
+
+
+@pytest.mark.parametrize("winner", [RunStatus.COMPLETED, RunStatus.FAILED])
+@pytest.mark.parametrize("before_write", [False, True])
+async def test_stop_preserves_terminal_racing_interruption(
+    tmp_path, monkeypatch, winner, before_write
+):
+    """取消收尾期间或查账之后已有其他终态，停止都返回胜者。"""
+    env = RecoveryEnv(tmp_path, ResumingFactory())
+    coord = env.coord
+    rid = await env.start_run()
+    await _until(lambda: _run_armed(env, rid), "成员未挂靠")
+    entered, release, joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    stop = env.so.stop_session
+    accept = coord.mark_stop_accepted
+    finish = env.store.finish
+
+    async def hold(sid):
+        """暂停在清理成员期间。"""
+        entered.set()
+        await release.wait()
+        await stop(sid)
+
+    def mark(run_id):
+        """让并发写入在停止受理之后发生。"""
+        accept(run_id)
+        joined.set()
+
+    async def race(run_id, status, **kwargs):
+        """在停止的最后一次读取和实际写入之间提交另一终态。"""
+        assert before_write and status == RunStatus.STOPPED
+        await finish(run_id, winner, error="first")
+        return await finish(run_id, status, **kwargs)
+
+    monkeypatch.setattr(env.so, "stop_session", hold)
+    monkeypatch.setattr(coord, "mark_stop_accepted", mark)
+    monkeypatch.setattr(env.store, "finish", race)
+    task = coord.get_run_task(rid)
+    task.cancel()
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+            stopping = asyncio.create_task(coord.stop_run(rid))
+            await joined.wait()
+            if not before_write:
+                await finish(rid, winner, error="first")
+            release.set()
+            result = await stopping
+            assert result.status == winner and result.error == "first"
+            assert await coord.stop_run(rid) == result
+            assert env.so.stopped == await env.store.list_session_ids(rid)
+            assert task.done() and coord.get_runtime(rid) is None
+    finally:
+        release.set()
+        await coord.shutdown()

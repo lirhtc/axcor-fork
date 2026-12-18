@@ -252,15 +252,17 @@ class _GroupControlEngine:
         """终态控制：受理即取得终态裁决权；run 任务收尾轮后统一走终态序列。"""
         coord = self._coord
         run = await self._gated_run(run_id)
+        rt = coord.get_runtime(run_id)
         if run.status in TERMINAL_STATUSES:
+            if rt is not None and rt.interruption_cleanup is not None:
+                await coord.join_interruption(rt)
             return run  # 查账 no-op（驱动裁决先落账的同款受理）
         # 受理标记先置位（本段无 await）：mint→spawn 窗口内受理的 stop 不再拉起。
         # container 无 spawn，置位即永久残留（无 run 任务退出可清），不设。
         if run.kind == RunKind.WORKFLOW:
             coord.mark_stop_accepted(run_id)
-            rt = coord.get_runtime(run_id)
             if rt is not None and rt.interruption_cleanup is not None:
-                await asyncio.shield(rt.interruption_cleanup)
+                await coord.join_interruption(rt)
                 return await coord.finish_run(run_id, RunStatus.STOPPED)
         await coord.kill_run_processes(run_id)  # 进程组先于 session 停止
         rt = coord.get_runtime(run_id)
@@ -461,9 +463,6 @@ class _TerminalSequencer:
         self._host.cancel_run_timers(run_id)
         if finish_status is None:
             return None
-        run = await coord.get_run(run_id)
-        if run.status in TERMINAL_STATUSES:
-            return run  # 落账前查账：终态已定即受理 no-op，不调 finish
         return await coord.finish_run(run_id, finish_status)
 
 
@@ -758,6 +757,9 @@ class RunCoordinator:
 
     async def restart_run(self, run_id: str) -> RunRecord:
         """终态 run 重开续跑：workflow 恢复驱动，container 立即重估收尾。"""
+        previous = self.get_runtime(run_id)
+        if previous is not None and previous.interruption_cleanup is not None:
+            await self.join_interruption(previous)
         reopened = await self._run_store.reopen(run_id)  # 非终态/implicit 在 store 拒绝
         self._stop_marked.discard(run_id)
         self._run_kinds.pop(run_id, None)
@@ -1002,8 +1004,15 @@ class RunCoordinator:
 
     async def shutdown(self) -> None:
         """关停步骤位：各 run 并发收尾（单 run 有界，多 run 不串行累加）；记录保持非终态。"""
+        runtimes = list(self._runtimes.items())
+        for rid, rt in runtimes:
+            if asyncio.current_task() in (rt.interruption_cleanup, self._tasks.get(rid)):
+                raise RuntimeError(f"run {rid} 不能在自身任务内等待关停")
         self._shutting_down = True
-        await _rc_helpers.shutdown_run_runtimes(list(self._runtimes.items()), self._shutdown_run)
+        await _rc_helpers.shutdown_run_runtimes(runtimes, self._shutdown_run)
+        for rid, rt in runtimes:
+            if rt.interruption_cleanup is not None and self._runtimes.get(rid) is rt:
+                raise TimeoutError(f"run {rid} 中断清理未退出，保留驱动池等待重试")
         self._driver_pools.shutdown()
 
     # ── 组件服务面（模块内组件类经此访问协调器状态与成员原语）──
@@ -1118,8 +1127,36 @@ class RunCoordinator:
         await self._apply_pause_state(run_id, rt, status, pause_reason)
 
     async def finish_run(self, run_id: str, finish_status: str) -> RunRecord:
-        """run 落终态并返回记录行。"""
-        return (await self._run_store.finish(run_id, finish_status)).record
+        """停止不改判已提交的终态，包含读取与写入之间的并发提交。"""
+        current = await self.get_run(run_id)
+        if current.status in TERMINAL_STATUSES:
+            return current
+        try:
+            return (await self._run_store.finish(run_id, finish_status)).record
+        except ValueError:
+            winner = await self.get_run(run_id)
+            if winner.status not in TERMINAL_STATUSES:
+                raise
+            return winner
+
+    async def join_interruption(self, rt: RunRuntime) -> None:
+        """等待同一代的清理和主任务退出，外层取消不转交给它们。"""
+        cleanup = rt.interruption_cleanup
+        task = self._tasks.get(rt.run_id)
+        if cleanup is None or self._runtimes.get(rt.run_id) is not rt:
+            return
+        if asyncio.current_task() in (cleanup, task):
+            raise RuntimeError(f"run {rt.run_id} 不能等待自己的中断清理")
+        if not cleanup.done():
+            _, pending = await asyncio.wait({cleanup}, timeout=STOP_DRAIN_TIMEOUT_S)
+            if pending:
+                raise TimeoutError(f"run {rt.run_id} 中断清理超时")
+        if task is not None:
+            # wait 不会将主任务自身的 CancelledError 误当成等待方被取消。
+            _, pending = await asyncio.wait({task}, timeout=TASK_CANCEL_EXIT_TIMEOUT_S)
+            if pending:
+                raise TimeoutError(f"run {rt.run_id} 主任务未退出")
+        cleanup.result()
 
     async def sequence_run_terminal(
         self, run_id: str, *, finish_status: str | None, drain_timeout: float
@@ -1257,7 +1294,7 @@ class RunCoordinator:
     async def _shutdown_run(self, run_id: str, rt: RunRuntime) -> None:
         """单 run 关停收尾：投递 stopped、排空窗（超时走代办快照）后走终态序列。"""
         if rt.interruption_cleanup is not None:
-            await asyncio.shield(rt.interruption_cleanup)
+            await self.join_interruption(rt)
             return
         task = self._tasks.get(run_id)
         if task is not None and not task.done():
@@ -1369,6 +1406,7 @@ class RunCoordinator:
         """run 任务退出回调：清运行时/任务注册表与 stale 停止标记，异常留痕。"""
         if self._tasks.get(run_id) is task:
             self._tasks.pop(run_id, None)
+            self._runtimes.pop(run_id, None)
             # 旧任务迟到回调不得清掉同一 run 新任务的停止受理标记。
             self._stop_marked.discard(run_id)
             tree = self._workspace_trees.pop(run_id, None)
@@ -1575,7 +1613,8 @@ class RunCoordinator:
     async def _detach_runtime(self, rt: RunRuntime) -> None:
         """run 任务退出时在检查点锁内摘除运行时登记。"""
         async with rt.checkpoint_lock:
-            if self._runtimes.get(rt.run_id) is rt:
+            # 中断时保留同代登记到完成回调，避免关闭树之前出现第二个收尾者。
+            if rt.interruption_cleanup is None and self._runtimes.get(rt.run_id) is rt:
                 self._runtimes.pop(rt.run_id, None)
 
     async def _resync_pause_from_ledger(self, rt: RunRuntime) -> None:

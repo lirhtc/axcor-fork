@@ -1245,3 +1245,76 @@ async def test_recovery_cancellation_and_concurrent_retry(tmp_path, monkeypatch,
         assert all(driver is reopened.driver for driver in decisions)
     finally:
         await coord.shutdown()
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_interruption_waits_for_tree_close(tmp_path, monkeypatch, shutdown):
+    """清理已完成但主任务未退出时不可提前返回，重试和重开不复用旧树。"""
+    root = tmp_path / "work"
+    root.mkdir()
+    h, rid = await _start_run_until_scopes(tmp_path, _prepare_then_hold(root), root, {"node-a"})
+    coord = h.coord
+    rt = coord.get_runtime(rid)
+    task = coord.get_run_task(rid)
+    tree = coord._workspace_trees[rid]
+    entered, release, joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    detach = coord._detach_runtime
+
+    async def hold(current):
+        """在清理子任务结束后阻塞主任务退出。"""
+        entered.set()
+        await release.wait()
+        await detach(current)
+
+    original = coord._shutdown_run if shutdown else coord.mark_stop_accepted
+
+    def observe(*args):
+        """确认停止或关停已进入等待。"""
+        joined.set()
+        return original(*args)
+
+    def close():
+        """按参数发起组停止或宿主关停。"""
+        return coord.shutdown() if shutdown else coord.stop_run(rid)
+
+    monkeypatch.setattr(coord, "_detach_runtime", hold)
+    monkeypatch.setattr(coord, "_shutdown_run" if shutdown else "mark_stop_accepted", observe)
+    try:
+        async with asyncio.timeout(10):
+            task.cancel()
+            await entered.wait()
+            assert rt.interruption_cleanup.done()
+            assert tree.ledger._conn is not None and tree.checkpoints._conn is not None
+            first = asyncio.create_task(close())
+            await joined.wait()
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            assert not task.done()
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    "workflow_controller.core.run_coordinator.TASK_CANCEL_EXIT_TIMEOUT_S", 0
+                )
+                with pytest.raises(TimeoutError):
+                    await close()
+            assert not task.done() and coord.get_runtime(rid) is rt
+            assert tree.ledger._conn is not None and coord._driver_pools._pools
+            joined.clear()
+            retry = asyncio.create_task(close())
+            await joined.wait()
+            assert not retry.done()
+            release.set()
+            await retry
+            assert task.done() and coord.get_runtime(rid) is None
+            assert coord.get_run_task(rid) is None and rid not in coord._stop_marked
+            assert rid not in coord._workspace_trees
+            assert tree.ledger._conn is None and tree.checkpoints._conn is None
+            assert (await coord.run_state(rid))["metrics"] is None
+            if not shutdown:
+                h.driver.set_plan(lambda _: [])
+                await coord.restart_run(rid)
+                assert coord._workspace_trees[rid] is not tree
+                assert coord.get_runtime(rid) is not rt
+    finally:
+        release.set()
+        await coord.shutdown()
