@@ -31,6 +31,7 @@ from workflow_controller.core.workspace.actions import (
     PrepareScopeWorkspace,
     ScopeWorkspaceSpec,
 )
+from workflow_controller.core.workspace.git_adapter import GitWorkspace
 from workflow_controller.core.workspace.oplog import OperationPhase, SagaOplog
 from workflow_controller.core.workspace.recovery import WorkspaceRecoveryError
 from workflow_controller.core.workspace.repository import (
@@ -106,13 +107,13 @@ asyncio.run(main())
 """
 
 
-@pytest.mark.parametrize("when", ["checkout", "before_record", "kill"])
+@pytest.mark.parametrize("when", ["checkout", "before_record", "kill", "cancel_recovery"])
 async def test_prepare_after_worktree_add_can_retry(tmp_path, monkeypatch, when):
     """在真实 worktree add 之后取消或杀死独立子进程，核对并重试同键。"""
     tree, sibling = await _site(tmp_path)
     repo = tree.repository
     path = repo.workspace_dir_for("a")
-    if when == "kill":
+    if when in {"kill", "cancel_recovery"}:
         tree.close()
         child = subprocess.run(
             [sys.executable, "-c", _CRASH, str(repo.root_dir)],
@@ -139,6 +140,9 @@ async def test_prepare_after_worktree_add_can_retry(tmp_path, monkeypatch, when)
         assert not path.exists() and not await repo.resolve_ref("refs/heads/scope/a")
         tree.close()
 
+    if when == "cancel_recovery":
+        await _cancel_after_unlock(repo.root_dir, monkeypatch)
+
     tree = _tree(repo.root_dir)
     try:
         await tree.initialize(existing_only=True)
@@ -149,6 +153,33 @@ async def test_prepare_after_worktree_add_can_retry(tmp_path, monkeypatch, when)
         assert await repo.resolve_ref("refs/heads/scope/b") == sibling.base_commit
     finally:
         tree.close()
+
+
+async def _cancel_after_unlock(root, monkeypatch):
+    """第二次启动刚解除工作树锁即取消，第三次启动仍须可以重试。"""
+    unlocked, release = asyncio.Event(), asyncio.Event()
+    unlock = GitWorkspace.unlock_preparation
+
+    async def hold(*args, **kwargs):
+        """停在已解锁但尚未移除工作树的窗口。"""
+        await unlock(*args, **kwargs)
+        unlocked.set()
+        await release.wait()
+
+    tree = _tree(root)
+    with monkeypatch.context() as patch:
+        patch.setattr(GitWorkspace, "unlock_preparation", hold)
+        task = asyncio.create_task(tree.initialize(existing_only=True))
+        try:
+            async with asyncio.timeout(10):
+                await unlocked.wait()
+                task.cancel()
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        finally:
+            release.set()
+            tree.close()
 
 
 @pytest.mark.parametrize(

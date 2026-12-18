@@ -1212,9 +1212,21 @@ class WorkspaceManager:
             ref = f"refs/heads/{self._require_workspace(parent)[1]}"
         if await self._repository.resolve_ref(ref) != operation.expected_old_head:
             raise WorkspaceManagerError(f"建区父引用已分叉，保留现场：{ref}")
-        await self._repository.discard_preparation(
-            workspace_key, path, ref, operation.expected_old_head, self._prepare_claim(operation)
+        cleanup = asyncio.create_task(
+            self._repository.discard_preparation(
+                workspace_key,
+                path,
+                ref,
+                operation.expected_old_head,
+                self._prepare_claim(operation),
+            )
         )
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            # 解锁、移除工作树、按原值删除分支之间不可因取消丢失归属标记。
+            await finish_rollback(lambda: cleanup)
+            raise
         await self._oplog.abandon(operation.client_op_id)
 
     @asynccontextmanager
