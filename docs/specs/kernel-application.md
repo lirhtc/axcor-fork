@@ -21,3 +21,9 @@
 [Python 客户端](../../packages/kernel/kernel_tests/integration/application_client.py) 只导入 CoreAPI 和 EventSubscription。用 `uv run pytest packages/kernel/kernel_tests/integration/test_application_hosts.py` 在临时数据上复现直写读回、工作流拒绝、Run 授权与双宿主隔离。每个订阅先消费 replay，再按需 poll。原 event 游标和 run.fetch_events 仍可独立调用。
 
 原 run.export_run 保持等待完成。新增 run.exports.start 经过相同的形态检查并立即返回任务 ID，progress、cancel 和 take 只操作本实例的任务。HTTP 下载领取后负责清理归档。boot 在 Run 关停前关闭任务表，手工装配并使用后台导出的调用方需在拆除时调用 run.exports.close()。独立驱动工厂仍支持 set_config_runtime，boot 不再改写该进程默认值。环境变量覆盖依然生效。
+
+## 订阅起点与导出回收
+
+同一订阅按顺序消费。首次迭代 replay 或 poll 时分别取得会话和 Run 的当前位置，二者都在读取回放记录和发出首帧之前确定，不承诺跨表原子快照。直接 poll 只看此后的增量。replay 只回放起点以内最近 50 条会话事件，提前退出即放弃未消费的历史。慢消费期间的新会话事件和 Run 事件在后续 poll 中按原顺序送达。会话快照异常时跳过该段，下一次 poll 再取当前位置。Run 快照重试一次仍失败则本次订阅跳过 Run 段。均不从空游标读取历史。增量查询异常保留原游标，取消向上传播。
+
+导出登记前和定时回调都检查过期记录。任务表清空时立即取消定时器，旧回调不得接管新定时器。领取与回收在同一锁内决定归档归属，锁外逐个删除，单个路径失败只记录错误。关闭时拒绝新任务并撤销未领取任务，沿用后台线程协作取消，不等待线程退出。已在执行的导出可能短暂与宿主关停并发，在下次进度回调退出或完成后自行清理未领取的归档。

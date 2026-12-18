@@ -69,7 +69,6 @@ def _seed_export_task(
             "error": None,
             "result": None,
             "zip_path": zip_path,
-            "cancel": False,
             "done_at": None,
         }
 

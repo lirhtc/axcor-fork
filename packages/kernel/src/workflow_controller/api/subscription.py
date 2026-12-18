@@ -33,37 +33,54 @@ class EventSubscription:
 
     def __init__(self, events: EventAPI) -> None:
         self._events = events
-        self._cursor = ""
-        self._run_cursor: str | None = ""
+        self._cursor: str | None = None
+        self._run_cursor: str | None = None
+        self._run_snapshot_attempted = False
+
+    async def _initialize(self) -> None:
+        """在首条回放之前确定两段起点，空游标不得作为增量查询参数。"""
+        if self._cursor is None:
+            try:
+                self._cursor = await asyncio.to_thread(self._events.snapshot_cursor) or None
+            except Exception:
+                log.exception("Session snapshot failed")
+        if self._run_snapshot_attempted:
+            return
+        for attempt in range(2):
+            try:
+                self._run_cursor = (
+                    await asyncio.to_thread(self._events.snapshot_run_event_cursor) or None
+                )
+                break
+            except Exception:
+                if attempt:
+                    log.exception("Run snapshot failed")
+        self._run_snapshot_attempted = True
 
     async def replay(self) -> AsyncIterator[dict[str, Any]]:
-        """先回放最近会话事件，再固定 Run 起点，失败时重试一次。"""
+        """仅回放起点以内的会话事件，提前退出不影响增量游标。"""
+        await self._initialize()
+        if self._cursor is None:
+            return
         try:
-            self._cursor = await asyncio.to_thread(self._events.snapshot_cursor)
             recent = await asyncio.to_thread(self._events.get_recent_at_cursor, self._cursor, 50)
             for event in recent:
                 yield vars(event).copy()
         except Exception:
             log.exception("Event replay failed")
-        for attempt in range(2):
-            try:
-                self._run_cursor = await asyncio.to_thread(self._events.snapshot_run_event_cursor)
-                break
-            except Exception:
-                if attempt:
-                    self._run_cursor = None
-                    log.exception("Run snapshot failed")
 
     async def poll(self) -> AsyncIterator[dict[str, Any]]:
-        """先会话后 Run，单段查询失败不影响另一段。"""
-        try:
-            self._cursor, events = await asyncio.to_thread(
-                self._events.get_since_cursor, self._cursor
-            )
-            for event in events:
-                yield vars(event).copy()
-        except Exception as exc:
-            log.debug("Event query failed: %s", exc)
+        """直接轮询以首次消费时为起点；先会话后 Run，两段独立容错。"""
+        await self._initialize()
+        if self._cursor is not None:
+            try:
+                self._cursor, events = await asyncio.to_thread(
+                    self._events.get_since_cursor, self._cursor
+                )
+                for event in events:
+                    yield vars(event).copy()
+            except Exception as exc:
+                log.debug("Event query failed: %s", exc)
         if self._run_cursor is None:
             return
         try:

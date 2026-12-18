@@ -48,12 +48,14 @@ class RunExports:
         self._lock = threading.Lock()
         self._tasks: dict[str, dict[str, Any]] = {}
         self._timer: threading.Timer | None = None
+        self._generation = 0
         self._closed = False
 
     def _schedule(self) -> None:
         """持锁时至多安排一个回收任务。"""
         if self._tasks and self._timer is None:
-            self._timer = threading.Timer(_EXPORT_SWEEP_INTERVAL, self._sweep)
+            self._generation += 1
+            self._timer = threading.Timer(_EXPORT_SWEEP_INTERVAL, self._sweep, (self._generation,))
             self._timer.daemon = True
             try:
                 self._timer.start()
@@ -61,36 +63,42 @@ class RunExports:
                 self._timer = None
                 raise
 
-    def _sweep(self) -> None:
-        """只回收超时终态对应的唯一 zip。"""
-        with self._lock:
-            self._timer = None
-            now = time.monotonic()
-            try:
-                for key, task in list(self._tasks.items()):
-                    if task["done_at"] is not None and now - task["done_at"] > _EXPORT_TTL:
-                        self._remove(key)
-            finally:
-                self._schedule()
-
-    def _remove(self, key: str) -> None:
-        """移除即取消，进行中的线程在进度回调或完成时自行收尾。"""
+    def _pop_locked(self, key: str) -> str | None:
+        """最后一个任务离开时停止本实例的定时器。"""
         task = self._tasks.pop(key)
-        if task["zip_path"]:
-            Path(task["zip_path"]).unlink(missing_ok=True)
+        if not self._tasks and self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        return task["zip_path"]
+
+    def _expire_locked(self) -> list[str | None]:
+        """持锁确定归档归属，文件清理留到解锁后。"""
+        now = time.monotonic()
+        return [
+            self._pop_locked(key)
+            for key, task in list(self._tasks.items())
+            if task["done_at"] is not None and now - task["done_at"] > _EXPORT_TTL
+        ]
+
+    def _sweep(self, generation: int) -> None:
+        """取消时回调可能已开始等待锁，过期回调不得碰新任务。"""
+        expired = []
+        try:
+            with self._lock:
+                if self._timer is None or generation != self._generation:
+                    return
+                self._timer = None
+                expired = self._expire_locked()
+                self._schedule()
+        finally:
+            _remove_archives(expired)
 
     def close(self) -> None:
-        """宿主关停时回收定时器和未下载产物。"""
+        """只撤销任务，不等待后台线程；迟到的结果由工作线程清理。"""
         with self._lock:
             self._closed = True
-            if self._timer:
-                self._timer.cancel()
-                self._timer = None
-            for key in list(self._tasks):
-                try:
-                    self._remove(key)
-                except OSError:
-                    logger.exception("Failed to remove export %s", key)
+            pending = [self._pop_locked(key) for key in list(self._tasks)]
+        _remove_archives(pending)
 
     async def start(self, run_id: str) -> str:
         """先检查 Run 是否存在及其类型，后台执行仍走 RunAPI 的导出守卫。"""
@@ -101,25 +109,31 @@ class RunExports:
         if refusal is not None:
             raise RunApiExportRefusedError(refusal)
         key = uuid.uuid4().hex
-        with self._lock:
-            if self._closed:
-                raise RunApiExportRefusedError("宿主已关停")
-            self._tasks[key] = dict(
-                run_id=run_id,
-                status="running",
-                done=0,
-                total=0,
-                error=None,
-                result=None,
-                zip_path=None,
-                done_at=None,
-            )
-            try:
-                self._schedule()
-                threading.Thread(target=self._execute, args=(key, run_id), daemon=True).start()
-            except BaseException:
-                self._tasks.pop(key)
-                raise
+        task = dict(
+            run_id=run_id,
+            status="running",
+            done=0,
+            total=0,
+            error=None,
+            result=None,
+            zip_path=None,
+            done_at=None,
+        )
+        expired = []
+        try:
+            with self._lock:
+                if self._closed:
+                    raise RunApiExportRefusedError("宿主已关停")
+                expired = self._expire_locked()
+                self._tasks[key] = task
+                try:
+                    self._schedule()
+                    threading.Thread(target=self._execute, args=(key, run_id), daemon=True).start()
+                except BaseException:
+                    self._pop_locked(key)
+                    raise
+        finally:
+            _remove_archives(expired)
         return key
 
     def _find(self, run_id: str, key: str, missing: str) -> dict[str, Any]:
@@ -141,7 +155,8 @@ class RunExports:
         """取消单个导出任务。"""
         with self._lock:
             self._find(run_id, key, "导出任务不存在：可能已完成或被回收")
-            self._remove(key)
+            path = self._pop_locked(key)
+        _remove_archives([path])
 
     def take(self, run_id: str, key: str) -> tuple[str, dict[str, Any]]:
         """成功领取后由下载方负责清理。"""
@@ -149,7 +164,7 @@ class RunExports:
             task = self._find(run_id, key, "导出任务不存在：可能已被回收或取消")
             if task["status"] != "done" or not task["zip_path"]:
                 raise ExportPendingError("导出尚未就绪，请等待完成或稍后重试")
-            self._tasks.pop(key)
+            self._pop_locked(key)
             return task["zip_path"], task["result"] or {}
 
     def _execute(self, task_id: str, run_id: str) -> None:
@@ -187,10 +202,10 @@ class RunExports:
                     )
                     return
             # 已取消：回收本次产物
-            _cleanup_export_archive(result)
+            _remove_archives([result.get("archive")])
         except _ExportCancelledError:
-            with self._lock:
-                self._tasks.pop(task_id, None)
+            # 只有任务已被移除时进度回调才会抛此异常。
+            return
         except Exception as exc:
             logger.exception("run %s export failed", run_id)
             with self._lock:
@@ -207,10 +222,11 @@ class RunExports:
             loop.close()
 
 
-def _cleanup_export_archive(result: dict[str, Any] | None) -> None:
-    # 只删 zip 文件：bundle 目录是最后一次完整导出的发布产物，保留可被后续
-    # 下载/覆盖复用，整目录删除会连带清掉它。zip 按任务唯一命名，删的是本
-    # 任务自己的产物，不碰同 run 更新一次导出的 zip。
-    if not result or not result.get("archive"):
-        return
-    Path(result["archive"]).unlink(missing_ok=True)
+def _remove_archives(paths: list[str | None]) -> None:
+    """只清理每个任务的唯一归档，单个路径失败不影响其他任务。"""
+    for path in paths:
+        if path:
+            try:
+                Path(path).unlink(missing_ok=True)
+            except OSError:
+                logger.exception("Failed to remove export %s", path)
