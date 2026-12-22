@@ -31,6 +31,8 @@ for message in history.interactions:
 
 独立调用方可用 `TranscriptReader(driver_id, cwd=directory).read_session(native_id)`。已有本地文件时可直接指定 `read_session(native_id, path=path)`，其中 `path` 为 `Path` 对象。DSH 要求指定文件，其他驱动也支持此方式，不会在指定文件缺失时改读其他来源。
 
+旧的 `transcript.claude_jsonl.read_session()` 遇到缺失、空白或损坏的文件时继续返回空列表。新入口遇到这些情况会报错，避免把读取失败当成成功导入。Claude 历史文件中以 `#` 起始的注释行可以跳过。
+
 ## 读取与执行的边界
 
 新会话在首次执行后取得原生 ID，恢复时沿用绑定，显式重新开始清除旧 ID 后不能再通过该会话读出旧记录。缺失、损坏、会话 ID 不符或不支持的来源应明确报错。历史导入先读完整会话，再由 Session 层把有序片段转换为展示事件，沿用原有本地保存与续跑策略。读取不写数据库、不发送历史输入、不触发执行 Hook。回放写入、上下文监控和离线审计保留各自的入口。

@@ -210,7 +210,7 @@ def _read(path: Path, native_id: str, *, summary_only: bool) -> Transcript:
     title = directory = model = ""
     cumulative = None
     interactions: list[RawInteraction] = []
-    for row in iter_jsonl(path):
+    for row in iter_jsonl(path, allow_comments=True):
         if row.get("sessionId") and row["sessionId"] != native_id:
             raise ValueError("Claude session ID mismatch")
         directory = directory or str(row.get("cwd") or "")

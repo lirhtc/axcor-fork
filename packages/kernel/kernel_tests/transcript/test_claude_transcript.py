@@ -19,6 +19,21 @@ import json
 import pytest
 
 from workflow_controller.driver.claude.transcript import load_transcript
+from workflow_controller.transcript.claude_jsonl import read_session
+
+
+def test_legacy_claude_file_reader_retains_empty_results_and_comments(tmp_path):
+    """旧的容错读取返回空列表，统一入口不能把损坏记录交给导入流程。"""
+    path = tmp_path / "sid.jsonl"
+    row = json.dumps({"type": "user", "message": {"content": "hello"}})
+    for content in (None, "", row + "\n{"):
+        if content is not None:
+            path.write_text(content)
+        assert read_session(str(path), "sid") == []
+        with pytest.raises(ValueError):
+            load_transcript(path, "sid")
+    path.write_text("  # archived session\n" + row)
+    assert [msg.text() for msg in read_session(str(path), "sid")] == ["hello"]
 
 
 def test_claude_result_counts_are_not_a_second_step(tmp_path):

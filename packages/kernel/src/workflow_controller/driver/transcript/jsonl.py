@@ -42,7 +42,7 @@ _MIN_MS = (datetime.min.replace(tzinfo=UTC) - _EPOCH) // timedelta(milliseconds=
 _MAX_MS = (datetime.max.replace(tzinfo=UTC) - _EPOCH) // timedelta(milliseconds=1)
 
 
-def iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
+def iter_jsonl(path: Path, *, allow_comments: bool = False) -> Iterator[dict[str, Any]]:
     """Read complete UTF-8 objects, failing an import on missing or corrupt history."""
     if path.suffix.lower() == ".7z":
         raise ValueError("7z transcript reading is not supported")
@@ -54,7 +54,7 @@ def iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
             else path.open(encoding="utf-8-sig")
         ) as stream:
             for number, line in enumerate(stream, 1):
-                if not line.strip():
+                if not line.strip() or (allow_comments and line.lstrip().startswith("#")):
                     continue
                 try:
                     record = json.loads(line)

@@ -30,8 +30,13 @@ logger = logging.getLogger(__name__)
 
 
 def read_session(file_path: str, session_id: str) -> list[RawInteraction]:
-    """将旧文件入口转给同一个离线解析器。"""
-    return load_transcript(Path(file_path), session_id).interactions
+    """原有调用方用空列表表示文件缺失、为空或无法解析。"""
+    if not file_path:
+        return []
+    try:
+        return load_transcript(Path(file_path), session_id).interactions
+    except (OSError, ValueError):
+        return []
 
 
 def list_subagent_sessions(file_path: str, session_id: str) -> list[tuple[str, str]]:
