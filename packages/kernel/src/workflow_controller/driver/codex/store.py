@@ -48,6 +48,44 @@ _COMPLETED_STATES = {
 }
 
 
+_COLLAB_ITEM_TYPES = ("CollabAgentToolCall", "collab_agent_tool_call", "collab_tool_call")
+
+
+def _collab_state_text(value: Any) -> str:
+    """归一协作状态：stdout 为 status 字段，rollout 为状态名作键。"""
+    if isinstance(value, dict):
+        status = value.get("status")
+        if isinstance(status, str):
+            return status
+        return next((key for key in value if isinstance(key, str)), "")
+    return str(value)
+
+
+def _codex_subagent_fact(data: dict[str, Any]) -> dict[str, Any] | None:
+    """从父 stdout 行提取子代理协作事实。"""
+    msg_type = data.get("type", "")
+    if msg_type == "thread.started":
+        parent_id = str(data.get("thread_id") or "")
+        return {"kind": "parent_started", "parent_id": parent_id} if parent_id else None
+    if msg_type != "item.completed":
+        return None
+    item = data.get("item")
+    if not isinstance(item, dict) or item.get("type") not in _COLLAB_ITEM_TYPES:
+        return None
+    child_ids = [str(value) for value in item.get("receiver_thread_ids") or [] if value]
+    states = item.get("agents_states")
+    return {
+        "kind": "collab",
+        "tool": str(item.get("tool") or ""),
+        "child_ids": child_ids,
+        "states": (
+            {str(key): _collab_state_text(value) for key, value in states.items()}
+            if isinstance(states, dict)
+            else {}
+        ),
+    }
+
+
 def find_rollout_file(codex_home: Path, child_thread_id: str) -> Path | None:
     """按子线程 id 精确匹配 rollout 文件，多文件时取最新。"""
     if not child_thread_id:

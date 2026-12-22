@@ -149,7 +149,7 @@ allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]
 id = "transcript-neutrality"
-name = "Transcript layer must not import any workflow_controller package"
+name = "Legacy transcript entry points only forward to offline readers"
 type = "forbidden"
 source_modules = ["workflow_controller.transcript"]
 forbidden_modules = [
@@ -168,6 +168,39 @@ forbidden_modules = [
     "workflow_controller.store",
     "workflow_controller.support",
     "workflow_controller.watchdog",
+]
+allow_indirect_imports = true
+
+ignore_imports = [
+    "workflow_controller.transcript.sources -> workflow_controller.driver.claude.sources",
+    "workflow_controller.transcript.sources -> workflow_controller.driver.opencode.sources",
+    "workflow_controller.transcript.sources -> workflow_controller.driver.transcript",
+    "workflow_controller.transcript.types -> workflow_controller.driver.transcript.types",
+    "workflow_controller.transcript.types -> workflow_controller.driver.opencode.transcript",
+    "workflow_controller.transcript.claude_jsonl -> workflow_controller.driver.claude.transcript",
+    "workflow_controller.transcript.claude_jsonl_out -> workflow_controller.driver.opencode.export",
+    "workflow_controller.transcript.opencode_db -> workflow_controller.driver.opencode.transcript",
+]
+
+[[tool.importlinter.contracts]]
+id = "offline-history"
+name = "Native history readers must not depend on execution, control or plugins"
+type = "forbidden"
+source_modules = [
+    "workflow_controller.driver.transcript",
+    "workflow_controller.driver.*.transcript",
+    "workflow_controller.driver.*.sources",
+    "workflow_controller.driver.opencode.export",
+]
+forbidden_modules = [
+    "workflow_controller.driver.*.cli",
+    "workflow_controller.driver.claude.sdk",
+    "workflow_controller.driver.cli_base",
+    "workflow_controller.transcript",
+    "workflow_controller.session",
+    "workflow_controller.api",
+    "workflow_controller.core",
+    "workflow_controller.plugins",
 ]
 allow_indirect_imports = true
 
