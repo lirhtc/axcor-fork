@@ -112,13 +112,13 @@ Workflow Controller 的运行时对象存在必要的双向协作（例如 `sess
 | 源包 | 禁止依赖 | 说明 |
 |---|---|---|
 | `api/http/routes`、`headless` | 除 `api` 外的 `workflow_controller.*` 后端内部包 | 内核 HTTP 路由只能额外依赖 `api/http/routes` 同目录模块，不得回导应用工厂与挂载层；`api/http/app.py` 与 `headless.py` 是本仓仅有的两个组合根 |
-| `transcript`（中性转录层） | 一切 `workflow_controller.*` 包（含 `__main__`），只依赖标准库 | 转录源定位与 claude-jsonl / opencode.db 编解码；只做格式翻译，不进控制面 |
+| `driver.transcript` 和各驱动的历史读取模块 | 执行驱动、会话控制、API 和插件 | 定位来源、解析记录、返回统一历史。旧 `transcript` 包保留原有导入路径及数据库工具。 |
 | `api`、`core` | 具体 `workflow_controller.plugins.*` | 公共计算放入中立约定模块，插件状态通过公开 API/端口读取 |
 | `plugin` SDK | `core`、`api`、`web`、具体 `plugins.*` | SDK 只定义契约，不反向绑定宿主实现 |
 | `plugins.<name>` | 其他 `plugins.<name>` 以及 `core`、`driver`、`store`、`api`、`web` | 内置插件只依赖 SDK、服务端口与公共基础包；宿主私有实现必须通过端口访问 |
 | `driver`、`event`、`hooks`、`store`、`watchdog` | `api`、`web`、具体 `plugins.*` | 底层运行时不得反向进入控制面或领域插件 |
 
-Import Linter 对当前无违规的边界实施零容忍检查：`plugin` SDK 不反向依赖宿主或具体插件，内置插件不依赖兄弟插件，低层运行时不反向进入控制面或领域插件，中性转录层零 workflow_controller 依赖。路由不回导组合根由架构测试的入口层规则实施，Console 静态模块不依赖内核由控制台仓的 Import Linter 检查实施。它检查源码中的直接导入并覆盖各包的子模块；经中立协议、事件或注入端口形成的间接依赖不作为违规。
+Import Linter 对当前无违规的边界实施零容忍检查：`plugin` SDK 不反向依赖宿主或具体插件，内置插件不依赖兄弟插件，低层运行时不反向进入控制面或领域插件，原生历史读取与执行驱动和上层服务隔离。旧转录入口只允许转发到指定的历史模块。路由不回导组合根由架构测试的入口层规则实施，Console 静态模块不依赖内核由控制台仓的 Import Linter 检查实施。它检查源码中的直接导入并覆盖各包的子模块；经中立协议、事件或注入端口形成的间接依赖不作为违规。
 
 架构测试覆盖完整矩阵，并显式注册顶层包角色；新增 `src/workflow_controller/<package>` 必须先登记，否则门禁失败。子包继承所属顶层包的角色，不需要单独登记。类型检查专用的纯 `if TYPE_CHECKING:` 或 `if typing.TYPE_CHECKING:` 分支不属于运行时依赖，两个门禁均忽略；但与条件组合的表达式仍按运行时依赖检查。模块边界匹配同时覆盖包本身及其子模块，不能通过把导入移动到 `__init__.py` 绕过。
 
@@ -367,7 +367,8 @@ sequenceDiagram
 - **Hook Server 实际端口**：controller 实例维护 `effective_hook_port`，端口只来自启动参数 CLI `--hook-port`，未指定时使用默认 `18765`；YAML 不再支持 `hook_server.port`。Hook Server 绑定、Claude `.claude/settings.json` 与 Codex `WORKFLOW_CONTROLLER_HOOK_SERVER_URL` 都以 `effective_hook_port` 为唯一事实源。完整设计见 [hook-server-port.md](specs/hook-server-port.md)。
 - **Hook 启动事务回滚**：Hook Server 绑定成功后的任何启动步骤失败（如 Claude hooks 写入失败）都必须先停止已绑定的 Hook Server，再卸载插件并停事件总线；不能只丢弃对象引用，留下仍监听端口的 TCPSite。
 - **SessionAPI.delete()**：统一执行 `stop_session → pool.remove → bus.emit(session_delete) → event_router.delete_session`；Web DELETE 路由只做参数校验和 HTTP 错误映射，不另行实现删除链路
-- **会话转录源查询**：调用方通过 `GET /api/v1/sessions/{session_id}/transcript-source` 按 Axcor 会话 ID 查询转录源。路由调用公开入口 `SessionAPI.locate_transcript_source()`，后者通过 `transcript_context()` 优先读取内存会话，池外则经 `EventStoreRouter.get_session_sync()` 读取 `sessions` 表中的原生 ID 和配置。后端用会话保存的 runtime、工作目录、环境覆盖、CLI wrapper 和 Codex 订阅目录定位文件。结果为 HTTP 200，成功体为 `{"ok":true,"source":"codex-jsonl","sessionId":"<原生会话 ID>","filePath":"<服务端绝对路径>"}`，会话不存在、原生 ID 未登记或文件缺失等业务失败返回 `{"ok":false,"error":"…"}`。
+- **[原生会话历史](specs/native-session-history.md)**　`SessionAPI.read_transcript()` 按已保存的驱动绑定读取 `Transcript`。摘要由 `meta` 提供，消息的 `parts` 依次记录正文、思考、工具、子会话与步骤。导入只消费这些标准片段。
+- **会话转录源查询**：调用方通过 `GET /api/v1/sessions/{session_id}/transcript-source` 按 Axcor 会话 ID 查询转录源。路由调用公开入口 `SessionAPI.locate_transcript_source()`，后者通过 `transcript_context()` 优先读取内存会话，池外则经 `EventStoreRouter.get_session_sync()` 读取 `sessions` 表中的原生 ID 和配置。后端用会话绑定的驱动、工作目录、环境覆盖、CLI wrapper 和 Codex 订阅目录定位文件。结果为 HTTP 200，成功体为 `{"ok":true,"source":"codex-jsonl","sessionId":"<原生会话 ID>","filePath":"<服务端绝对路径>"}`，会话不存在、原生 ID 未登记或文件缺失等业务失败返回 `{"ok":false,"error":"…"}`。
 - 转录源路由通过 Pydantic 校验 HTTP 响应，OpenAPI 以 `ok: true` 和 `ok: false` 声明两种 HTTP 200 响应体及各自的必填字段。
 - **转录源错误边界**：`locate_transcript_source()` 将会话不存在、原生 ID 未登记、存储配置损坏（例如 `env_overrides` 不是字典）及文件缺失等业务失败转换为 `ok:false` 响应。SQLite 锁忙等基础设施故障由 HTTP 层返回 500。
 - **定位时机与状态**：会话创建时将配置写入 `sessions` 表，驱动取得原生 ID 后的持久化仍由会话生命周期负责。启动恢复、执行或结束后均在查询时检查文件是否存在。查询只读，成功、失败、取消和重试均无会话状态或池驻留变更。配置为 `cli_wrapper="cpx"` 时，在 `CANNBOT_PROXY_DIR`、有效 home 和服务进程 home 的 Insight 捕获目录中依次查找 `cpx-<原生 ID>.jsonl` 及其 gzip、7z 版本，按捕获格式返回 `claude-jsonl`，捕获缺失直接返回业务失败。
@@ -513,7 +514,7 @@ class RunRecord:
   把工作流方言翻译交给 format 所有者，核心只做账面装配、会话单元生产、
   结构校验与确定性写包（同 run 并发导出经进程内 run 级锁串行，发布走备份换名——
   任意失败点保留最近一次可用包）；会话单元格式统一 claude-jsonl——claude 直拷、
-  opencode 经 `workflow_controller.transcript` 转换轨（读取面 v1/v2 双轨：按会话落表探测
+  OpenCode 经 `driver.opencode.export` 转换（读取面 v1/v2 双轨：按会话落表探测
   `session_v2`/`session_message`，miss 回落旧三表，多 runtime 演进见设计稿 §16）；
   产物落 run 根 `export/{run_id}-bundle/`，任意非
   pending 状态可导（时点快照），隐式 run 拒绝；`workflow.json` 的 `verification.status` 支持 `stopped`，用于 graph 导出中被停止的 reviewer/verifier 成员；该值是对既有三态的兼容扩展，旧包与既有 worker 导出仍合法。贡献者超时/异常与 zip 写入失败映射

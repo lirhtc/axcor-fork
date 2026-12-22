@@ -15,6 +15,13 @@
 """Driver 历史读取入口、标准消息和有序片段类型。"""
 
 from .jsonl import timestamp_ms, utc_from_ms
+from .reader import (
+    TranscriptReader,
+    TranscriptSource,
+    load_transcript,
+    resolve_roster_source,
+    resolve_transcript_source,
+)
 from .types import (
     Child,
     RawInteraction,
@@ -39,6 +46,11 @@ __all__ = [
     "ToolUse",
     "Transcript",
     "TranscriptMeta",
+    "TranscriptReader",
+    "TranscriptSource",
+    "load_transcript",
+    "resolve_roster_source",
+    "resolve_transcript_source",
     "timestamp_ms",
     "utc_from_ms",
 ]
