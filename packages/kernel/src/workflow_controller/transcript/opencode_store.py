@@ -22,8 +22,12 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from itertools import chain
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 # 只读连接等待写入锁释放的时长（毫秒）；opencode 的写入是亚毫秒级，
 # 超时只在罕见争用时触发，由调用方按 best-effort 回退
@@ -37,14 +41,74 @@ def opencode_db_path(env: dict[str, str] | None = None) -> Path:
     return Path(xdg) / "opencode" / "opencode.db"
 
 
+def connect_readonly(path: Path) -> sqlite3.Connection:
+    """保留 SQLite 的打开错误，转义路径中的 # 和 ?，连接由调用方关闭。"""
+    return sqlite3.connect(
+        f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_MS / 1000
+    )
+
+
 def open_ro_db(path: Path) -> sqlite3.Connection | None:
-    """打开带 busy_timeout 的只读连接；失败返回 None（调用方回落空结果）。"""
+    """实时进度和回放在库暂不可用时沿用空结果。"""
     try:
-        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_MS / 1000)
-        con.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
-        return con
+        return connect_readonly(path)
     except sqlite3.Error:
         return None
+
+
+def tables(db: sqlite3.Connection) -> set[str]:
+    """兼容单版本、双写和没有 event 表的旧库。"""
+    return {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def session_row(db: sqlite3.Connection, sid: str) -> tuple[bool, sqlite3.Row] | None:
+    """按原生 ID 选择会话表，v2 未命中才查 v1。"""
+    available = tables(db)
+    for table in ("session_v2", "session"):
+        if table in available:
+            row = db.execute(f"SELECT * FROM {table} WHERE id=?", (sid,)).fetchone()
+            if row is not None:
+                return table == "session_v2", row
+    return None
+
+
+def v1_messages(
+    db: sqlite3.Connection, sid: str
+) -> Iterator[tuple[sqlite3.Row, list[sqlite3.Row]]]:
+    """同库按原生消息分组，空会话不查 part，旧表可没有 part.session_id。"""
+    messages = db.execute(
+        "SELECT id, time_created, data FROM message WHERE session_id = ? ORDER BY time_created, id",
+        (sid,),
+    )
+    columns = {row[1] for row in db.execute("PRAGMA table_info(part)")}
+    if not {"message_id", "time_created", "id", "data"} <= columns:
+        raise ValueError("Invalid OpenCode part table")
+    first = messages.fetchone()
+    if first is None:
+        return
+    scoped = "session_id" in columns
+    parts: dict[str, list[sqlite3.Row]] = {}
+    for part in db.execute(
+        """
+        SELECT * FROM part WHERE message_id IN (SELECT id FROM message WHERE session_id=?)
+        ORDER BY time_created, CASE WHEN id NOT GLOB '*[^0-9]*' THEN CAST(id AS INTEGER) END, id
+    """,
+        (sid,),
+    ):
+        if scoped and part["session_id"] != sid:
+            raise ValueError("OpenCode part session mismatch")
+        parts.setdefault(part["message_id"], []).append(part)
+    for message in chain((first,), messages):
+        yield message, parts.pop(message["id"], [])
+
+
+def v2_messages(db: sqlite3.Connection, sid: str) -> sqlite3.Cursor:
+    """正文和旧导出均按 v2 数值序读取内嵌消息。"""
+    return db.execute(
+        "SELECT id, type, seq, time_created, data FROM session_message "
+        "WHERE session_id = ? ORDER BY CAST(seq AS INTEGER), time_created",
+        (sid,),
+    )
 
 
 def fetch_rows(

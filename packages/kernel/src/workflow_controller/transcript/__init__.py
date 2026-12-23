@@ -12,11 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""中性转录层：转录源定位与 claude-jsonl / opencode.db 编解码。
-
-只依赖标准库，供内核 run 导出与领域上传面共同消费，不反向依赖其他
-workflow_controller 包。
-"""
+"""稳定的来源定位、只读原语及旧写出接口，仅依赖标准库。"""
 
 from workflow_controller.transcript.claude_jsonl_out import (
     write_opencode_session,

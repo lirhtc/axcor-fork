@@ -123,7 +123,11 @@ from workflow_controller.plugin.file_changes import (
 )
 from workflow_controller.plugin.registry import PluginRegistry
 from workflow_controller.session.events import Event, EventType
-from workflow_controller.session.manager import SessionPool
+from workflow_controller.session.manager import (
+    SessionPool,
+    session_from_binding,
+    stored_session_config,
+)
 from workflow_controller.session.session import SessionState
 from workflow_controller.store.event_router import EventStoreRouter
 from workflow_controller.support.tasks import finish_before_cancel
@@ -2026,8 +2030,23 @@ class Orchestrator:
             str(data.get("agent_id") or ""),
             started=False,
         )
+        path = data.get("agent_transcript_path", "")
+        session = self.pool.get(mig_session_id)
+        if path and session is None:
+            try:
+                row = self.event_router.read_session_binding(mig_session_id)
+                if row is not None:
+                    session = session_from_binding(row, stored_session_config(row))
+                elif self._affiliation is not None:
+                    # 仅无会话行和 Run 归属服务的旧独立钩子沿用纯路径入口。
+                    path = ""
+            except Exception:
+                logger.debug(
+                    "Cannot resolve subagent binding for %s", mig_session_id, exc_info=True
+                )
+                path = ""
         total_tokens, content = summarize_subagent_transcript(
-            data.get("agent_transcript_path", ""),
+            path, session=session, scan_user_homes=self.config.claude_scan_user_homes
         )
         data["content"] = content
         data["total_tokens"] = total_tokens

@@ -546,6 +546,7 @@ async def _sdk_subagent_stop_cb(
         # the {content, total_tokens} format.
         total_tokens, content = summarize_subagent_transcript(
             input_data.get("agent_transcript_path", ""),
+            driver_id="claude_sdk",
         )
         await hooks.on_subagent_stop(
             hooks.session_id,

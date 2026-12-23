@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -65,6 +66,10 @@ DEPENDENCY_RULES = {
             "Expose the required capability through workflow_controller.api, then replace the "
             "internal import with that API."
         ),
+    ),
+    "api-or-core-imports-vendor-transcript": RuleDefinition(
+        problem="The API or core layer imports a vendor transcript implementation.",
+        fix_guidance="Select the reader through driver.factory.get_transcript_reader.",
     ),
     "api-or-core-imports-concrete-plugin": RuleDefinition(
         problem="The API or core layer imports a concrete built-in plugin.",
@@ -223,6 +228,9 @@ def _record_rule(record: ImportRecord) -> tuple[str | None, str]:
     if is_http_route or source == "workflow_controller.headless":
         return _entrypoint_rule(target, is_http_route), target
     if _matches_any_package(source, ("workflow_controller.api", "workflow_controller.core")):
+        imported = f"{target}.{record.symbol}" if record.kind == "from" else target
+        if re.match(r"^workflow_controller\.driver\.[^.]+\.transcript(?:\.|$)", imported):
+            return "api-or-core-imports-vendor-transcript", imported
         if _is_module_or_descendant(target, "workflow_controller.plugins"):
             return "api-or-core-imports-concrete-plugin", target
         return None, target

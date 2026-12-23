@@ -17,11 +17,16 @@
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from types import ModuleType
+
     from workflow_controller.driver.protocol import Driver
     from workflow_controller.driver.provider_env_builder import ProviderEnvBuilder
+    from workflow_controller.driver.transcript import TranscriptReader
 
 _config_runtime: str = "claude_sdk"
 
@@ -44,9 +49,95 @@ def resolve_runtime(runtime: str | None = None, *, default: str | None = None) -
     return resolved or "claude_sdk"
 
 
+def _claude() -> ModuleType:
+    """只加载 Claude 包入口。"""
+    import workflow_controller.driver.claude as package
+
+    return package
+
+
+def _opencode() -> ModuleType:
+    """只加载 OpenCode 包入口。"""
+    import workflow_controller.driver.opencode as package
+
+    return package
+
+
+def _codex() -> ModuleType:
+    """只加载 Codex 包入口。"""
+    import workflow_controller.driver.codex as package
+
+    return package
+
+
+def _dsh() -> ModuleType:
+    """只加载 DSH 包入口。"""
+    import workflow_controller.driver.dsh as package
+
+    return package
+
+
+def _claude_reader() -> type[TranscriptReader]:
+    """按需加载 Claude 历史读取器。"""
+    from workflow_controller.driver.claude.transcript import ClaudeReader
+
+    return ClaudeReader
+
+
+def _opencode_reader() -> type[TranscriptReader]:
+    """按需加载 OpenCode 历史读取器。"""
+    from workflow_controller.driver.opencode.transcript import OpenCodeReader
+
+    return OpenCodeReader
+
+
+def _codex_reader() -> type[TranscriptReader]:
+    """按需加载 Codex 历史读取器。"""
+    from workflow_controller.driver.codex.transcript import CodexReader
+
+    return CodexReader
+
+
+def _dsh_reader() -> type[TranscriptReader]:
+    """按需加载 Dsh 历史读取器。"""
+    from workflow_controller.driver.dsh.transcript import DshReader
+
+    return DshReader
+
+
+@dataclass(frozen=True)
+class DriverSpec:
+    """同一项定义负责执行、包级导出和只读历史。"""
+
+    package_name: str
+    package: Callable[[], ModuleType]
+    class_name: str
+    reader: Callable[[], type[TranscriptReader]]
+    custom_provider: bool = False
+    export_class: bool = True
+
+    def driver_class(self) -> type[Driver]:
+        """子包按需加载并缓存执行类。"""
+        return getattr(self.package(), self.class_name)
+
+
+DRIVERS = {
+    "claude_sdk": DriverSpec("claude", _claude, "ClaudeSDKDriver", _claude_reader),
+    "claude_cli": DriverSpec("claude", _claude, "ClaudeCLIDriver", _claude_reader),
+    "opencode": DriverSpec(
+        "opencode", _opencode, "OpenCodeDriver", _opencode_reader, custom_provider=True
+    ),
+    "codex_cli": DriverSpec("codex", _codex, "CodexCLIDriver", _codex_reader, custom_provider=True),
+    "dsh": DriverSpec(
+        "dsh", _dsh, "DshDriver", _dsh_reader, custom_provider=True, export_class=False
+    ),
+}
+_ALIASES = {"claude_code": "claude_sdk"}
+
+
 def canonical_driver_id(runtime: str) -> str:
     """将已选定的运行时别名转成稳定的工厂键，不读取环境。"""
-    return "claude_sdk" if runtime == "claude_code" else runtime
+    return _ALIASES.get(runtime, runtime) if isinstance(runtime, str) else runtime
 
 
 def resolve_driver_id(runtime: str | None, *, driver_id: str | None = None) -> str:
@@ -54,23 +145,28 @@ def resolve_driver_id(runtime: str | None, *, driver_id: str | None = None) -> s
     return canonical_driver_id(driver_id if driver_id is not None else resolve_runtime(runtime))
 
 
+def _definition(key: str) -> DriverSpec:
+    """显式绑定缺失时拒绝读写该原生会话。"""
+    if not isinstance(key, str) or key not in DRIVERS:
+        supported = ", ".join((*DRIVERS, *_ALIASES))
+        raise ValueError(f"Unknown runtime: {key!r}. Supported: {supported}")
+    return DRIVERS[key]
+
+
 def get_provider_env_builder(runtime: str) -> ProviderEnvBuilder:
     """Get the driver's policy for an already resolved runtime without creating a driver."""
-    if runtime == "codex_cli":
-        from workflow_controller.driver.codex import CodexCLIDriver
-
-        return CodexCLIDriver.provider_env_builder
-    if runtime == "opencode":
-        from workflow_controller.driver.opencode import OpenCodeDriver
-
-        return OpenCodeDriver.provider_env_builder
-    if runtime == "dsh":
-        from workflow_controller.driver.dsh import DshDriver
-
-        return DshDriver.provider_env_builder
+    spec = DRIVERS.get(canonical_driver_id(runtime))
+    if spec and spec.custom_provider:
+        return spec.driver_class().provider_env_builder
     from workflow_controller.driver.protocol import Driver
 
     return Driver.provider_env_builder
+
+
+def get_transcript_reader(driver_id: str) -> TranscriptReader:
+    """仅按已绑定的驱动取读取器，不使用执行默认值或环境覆盖。"""
+    key = canonical_driver_id(driver_id)
+    return _definition(key).reader()(key)
 
 
 def create_driver(
@@ -80,52 +176,16 @@ def create_driver(
     for_provider_probe: bool = False,
     **kwargs: Any,
 ) -> Driver:
-    """Create a Driver instance for the given runtime.
-
-    Priority: bound driver_id > WORKFLOW_CONTROLLER_DRIVER > requested runtime > default.
-
-    ``for_provider_probe`` 将 Claude CLI 查询限制为凭证和模型探测。
-
-    Supported runtimes:
-    - claude_sdk / claude_code: Claude Agent SDK (in-process)
-    - claude_cli: Claude CLI (subprocess, supports OAuth via CLAUDE_CODE_OAUTH_TOKEN)
-    - opencode: opencode CLI (subprocess; GLM / third-party endpoints)
-    - codex_cli: OpenAI Codex CLI (subprocess `codex exec --json`)
-    - dsh: DeepSeek Harness headless CLI (subprocess, optional runtime binary)
-    """
+    """按绑定、环境、请求、全局配置的优先级创建执行器。"""
     resolved = resolve_driver_id(runtime, driver_id=driver_id)
     cli_wrapper = kwargs.pop("cli_wrapper", "")
     if cli_wrapper not in ("", "cpx"):
         raise ValueError(f"Unsupported CLI wrapper: {cli_wrapper!r}")
-    if resolved == "claude_sdk":
-        from workflow_controller.driver.claude import ClaudeSDKDriver
-
-        return ClaudeSDKDriver(**kwargs)
+    spec = _definition(resolved)
+    if cli_wrapper and resolved == "dsh":
+        raise ValueError("dsh does not support cli_wrapper")
+    if cli_wrapper and resolved != "claude_sdk":
+        kwargs["command_prefix"] = [cli_wrapper]
     if resolved == "claude_cli":
-        from workflow_controller.driver.claude import ClaudeCLIDriver
-
-        if cli_wrapper == "cpx":
-            kwargs["command_prefix"] = ["cpx"]
-        return ClaudeCLIDriver(for_provider_probe=for_provider_probe, **kwargs)
-    if resolved == "opencode":
-        from workflow_controller.driver.opencode import OpenCodeDriver
-
-        if cli_wrapper == "cpx":
-            kwargs["command_prefix"] = ["cpx"]
-        return OpenCodeDriver(**kwargs)
-    if resolved == "codex_cli":
-        from workflow_controller.driver.codex import CodexCLIDriver
-
-        if cli_wrapper == "cpx":
-            kwargs["command_prefix"] = ["cpx"]
-        return CodexCLIDriver(**kwargs)
-    if resolved == "dsh":
-        if cli_wrapper:
-            raise ValueError("dsh does not support cli_wrapper")
-        from workflow_controller.driver.dsh import DshDriver
-
-        return DshDriver(**kwargs)
-    raise ValueError(
-        f"Unknown runtime: {resolved!r}. Supported: claude_sdk, claude_code, claude_cli, "
-        "opencode, codex_cli, dsh"
-    )
+        kwargs["for_provider_probe"] = for_provider_probe
+    return spec.driver_class()(**kwargs)

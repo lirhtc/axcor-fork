@@ -112,7 +112,7 @@ Workflow Controller 的运行时对象存在必要的双向协作（例如 `sess
 | 源包 | 禁止依赖 | 说明 |
 |---|---|---|
 | `api/http/routes`、`headless` | 除 `api` 外的 `workflow_controller.*` 后端内部包 | 内核 HTTP 路由只能额外依赖 `api/http/routes` 同目录模块，不得回导应用工厂与挂载层；`api/http/app.py` 与 `headless.py` 是本仓仅有的两个组合根 |
-| `transcript`（中性转录层） | 一切 `workflow_controller.*` 包（含 `__main__`），只依赖标准库 | 转录源定位与 claude-jsonl / opencode.db 编解码；只做格式翻译，不进控制面 |
+| `transcript`（中性转录层） | 一切 `workflow_controller.*` 包（含 `__main__`），只依赖标准库 | 保留转录源定位、只读查询与旧格式兼容入口。历史读取和会话单元写出由驱动负责 |
 | `api`、`core` | 具体 `workflow_controller.plugins.*` | 公共计算放入中立约定模块，插件状态通过公开 API/端口读取 |
 | `plugin` SDK | `core`、`api`、`web`、具体 `plugins.*` | SDK 只定义契约，不反向绑定宿主实现 |
 | `plugins.<name>` | 其他 `plugins.<name>` 以及 `core`、`driver`、`store`、`api`、`web` | 内置插件只依赖 SDK、服务端口与公共基础包；宿主私有实现必须通过端口访问 |
@@ -510,11 +510,11 @@ class RunRecord:
   `POST /api/v1/runs/{id}/export[?archive=zip]`（导出 cannbot workflow bundle：
   `RunExportService`（`core/run_export.py`）从守护进程单库与 run 根取齐事实，
   经驱动工厂的可选方法 `export_contribution`（SDK 协议 `plugin/run_export.py`）
-  把工作流方言翻译交给 format 所有者，核心只做账面装配、会话单元生产、
-  结构校验与确定性写包（同 run 并发导出经进程内 run 级锁串行，发布走备份换名——
-  任意失败点保留最近一次可用包）；会话单元格式统一 claude-jsonl——claude 直拷、
-  opencode 经 `workflow_controller.transcript` 转换轨（读取面 v1/v2 双轨：按会话落表探测
-  `session_v2`/`session_message`，miss 回落旧三表，多 runtime 演进见设计稿 §16）；
+  把工作流方言翻译交给 format 所有者。核心负责成员清单、完整性、校验与确定性写包。
+  同 run 的导出串行，暂存完成后换名发布。会话按记录中保存的绑定，
+  经 `get_transcript_reader` 取得驱动读取器并调用 `persist`。
+  Claude、Codex、DSH 保留原生 JSONL，OpenCode 从只读快照按消息边界写出。
+  主子单元和兼容约定见[会话历史](specs/transcript-reader.md)。
   产物落 run 根 `export/{run_id}-bundle/`，任意非
   pending 状态可导（时点快照），隐式 run 拒绝；`workflow.json` 的 `verification.status` 支持 `stopped`，用于 graph 导出中被停止的 reviewer/verifier 成员；该值是对既有三态的兼容扩展，旧包与既有 worker 导出仍合法。贡献者超时/异常与 zip 写入失败映射
   503，不落 run 任何状态）。`archive_name` 只取文件名（basename），落点限定在 run 根

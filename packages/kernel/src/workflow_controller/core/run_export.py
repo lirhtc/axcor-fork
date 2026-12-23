@@ -17,7 +17,7 @@
 核心只出账面与搬运：从守护进程单库取齐 run 记录、成员名册、两表事件、
 驱动快照与冻结程序，经 SDK 贡献协议把 format 方言翻译权交给驱动工厂；
 无贡献者时走通用兜底（run_sessions + 进程聚合 + handoff 边）。会话单元
-由转录源定位与 claude-jsonl 转换生产；校验失败不产残包（临时目录 + 备份
+由已绑定驱动的读取器负责持久化；校验失败不产残包（临时目录 + 备份
 换名发布）。同一 run 状态未变时两次导出字节一致；同 run 并发导出串行。
 """
 
@@ -38,6 +38,7 @@ import jsonschema
 
 from workflow_controller.core.runs import RunKind, RunStatus
 from workflow_controller.core.schemas import WORKFLOW_BUNDLE_SCHEMA, WORKFLOW_BUNDLE_SCHEMA_TEXT
+from workflow_controller.driver.factory import get_transcript_reader
 from workflow_controller.plugin.run_export import (
     RunExportContribution,
     RunExportRequest,
@@ -45,12 +46,9 @@ from workflow_controller.plugin.run_export import (
     WorkflowRelationContribution,
     synthetic_member_id,
 )
+from workflow_controller.session.manager import session_from_binding, stored_session_config
 from workflow_controller.store.run_events_cursor import RunEventsCursor
-from workflow_controller.transcript import (
-    resolve_roster_source,
-    write_opencode_session,
-    write_opencode_subagents,
-)
+from workflow_controller.support.tasks import finish_before_cancel
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -58,7 +56,6 @@ if TYPE_CHECKING:
 
     from workflow_controller.core.runs import RunRecord, RunStore
     from workflow_controller.store.event_store import EventStore
-    from workflow_controller.transcript import TranscriptSource
 
 logger = logging.getLogger(__name__)
 
@@ -169,7 +166,7 @@ class RunExportService:
         run_root: Callable[[str], Path],
         factory_lookup: Callable[[str], Any],
         guarded_call: Callable[..., Any],
-        default_runtime: str = "",
+        default_runtime: str = "",  # 保留旧构造签名，导出不使用当前默认运行时。
         scan_user_homes: bool = False,
     ) -> None:
         self._run_store = run_store
@@ -177,7 +174,6 @@ class RunExportService:
         self._run_root = run_root
         self._factory_lookup = factory_lookup
         self._guarded_call = guarded_call
-        self._default_runtime = default_runtime
         self._scan_user_homes = scan_user_homes
         self._cursor = RunEventsCursor(event_store)
         self._export_locks: dict[str, _ExportLockSlot] = {}
@@ -187,7 +183,7 @@ class RunExportService:
     def _process_members(
         request: RunExportRequest,
     ) -> list[WorkflowMemberContribution]:
-        exits: dict[str, dict[str, Any]] = {}
+        exits: dict[str, Mapping[str, Any]] = {}
         first_output: dict[str, str] = {}
         for ev in request.events:
             if ev.get("source") != "run_events":
@@ -238,45 +234,18 @@ class RunExportService:
 
     # ── 请求装配 ────────────────────────────────────────────────
 
-    @staticmethod
     def _write_session_unit(
-        native: str,
-        source: TranscriptSource,
-        sessions_root: Path,
-    ) -> bool:
-        unit_dir = sessions_root / f"{native}.native"
-        unit_dir.mkdir(parents=True, exist_ok=True)
-        jsonl_path = unit_dir / f"{native}.jsonl"
-        if source.kind in {"claude-jsonl", "codex-jsonl"}:
-            written = source.path.is_file()
-            if written:
-                shutil.copyfile(source.path, jsonl_path)
-        else:
-            written = write_opencode_session(source.path, native, jsonl_path)
-        if not written:
-            # 缺席不留空单元目录（完整性降级由调用方置 location=null）
-            shutil.rmtree(unit_dir, ignore_errors=True)
-            return False
-        meta = {
-            "x_context_bay": {
-                "schema": "cc-session-meta",
-                "version": 1,
-                "data": {
-                    "producer": "workflow-controller-run-export",
-                    "framework": source.framework,
-                    "sid": native,
-                },
-            }
-        }
-        (unit_dir / f"{native}.meta.json").write_text(
-            json.dumps(meta, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
+        self, row: Mapping[str, Any], sessions_root: Path, members: frozenset[str]
+    ) -> list[str]:
+        """以持久化身份委托驱动写入，不重新选择执行器。"""
+        entry = dict(row)
+        session = session_from_binding(entry, stored_session_config(entry))
+        if not session.driver_id:
+            raise ValueError("Missing driver binding")
+        reader = get_transcript_reader(session.driver_id)
+        return reader.persist(
+            session, sessions_root, members=members, scan_user_homes=self._scan_user_homes
         )
-        if source.kind == "opencode-db":
-            # 子代理会话（task 派发的 subagent）随父会话一并落 subagents/，
-            # 供 Insight 关联「执行正文」——否则 task 调用指向的子会话 ID 无处可寻
-            write_opencode_subagents(source.path, native, unit_dir)
-        return True
 
     async def export_run(
         self,
@@ -297,15 +266,17 @@ class RunExportService:
         # 同 run 串行：临时/目标目录按 run 固定命名，并发写互毁。
         # 锁经 to_thread 在副线程等待——同步 acquire 会卡死单 loop 下的
         # asyncio.gather 调用方（首任务持锁后其余任务阻塞事件循环）。
-        # 注意本等待不可取消：排队协程被 cancel 后副线程仍会替它完成
-        # acquire 并退出而不释放，搁浅一个排队线程。RunAPI.export_run 是
-        # 公共面，调用方不得 cancel 本协程（路由后台线程 run_until_complete
-        # 跑满全程，当前无取消方）。
         slot = self._lock_slot_for(run_id)
         acquired = False
-        try:
-            await asyncio.to_thread(slot.lock.acquire)
+
+        def acquire() -> None:
+            """取消时也先等副线程获取锁，再在 finally 中释放。"""
+            nonlocal acquired
+            slot.lock.acquire()
             acquired = True
+
+        try:
+            await finish_before_cancel(asyncio.to_thread(acquire))
             outcome = await self._export_locked(run_id, archive, progress_cb, archive_name)
         finally:
             if acquired:
@@ -510,7 +481,7 @@ class RunExportService:
         self,
         request: RunExportRequest,
         contribution: RunExportContribution,
-    ) -> tuple[dict[str, Any], dict[str, dict[str, Any]], bool]:
+    ) -> tuple[dict[str, Any], dict[str, Mapping[str, Any]], bool]:
         """贡献 → workflow.json 文档；返回文档、native→roster 行索引、
         与是否有源会话 id 无法解析到 native 的降级事实。
         """
@@ -521,9 +492,12 @@ class RunExportService:
         for sid, row in request.roster.items():
             if row.get("native_session_id"):
                 native_of[sid] = row["native_session_id"]
-        native_roster = {
-            native_of[sid]: row for sid, row in request.roster.items() if sid in native_of
-        }
+        native_roster: dict[str, Mapping[str, Any]] = {}
+        for sid, row in request.roster.items():
+            if sid in native_of:
+                native = native_of[sid]
+                # 不允许同一原生 ID 的两条绑定彼此覆盖。
+                native_roster[native] = row if native not in native_roster else {}
         unresolved = _has_unresolved_sessions(contribution, native_of)
         run = request.run
         name = contribution.name or run.labels.get("name") or run.run_id
@@ -635,12 +609,14 @@ class RunExportService:
         """暂存目录内生产会话单元与文档、校验后换名发布；返回 (完整性, 缺席清单)。"""
         try:
             (tmp_dir / "sessions").mkdir(parents=True, exist_ok=True)
-            produced_ok, missing_sessions = await asyncio.to_thread(
-                self._produce_session_units,
-                document,
-                native_roster,
-                tmp_dir / "sessions",
-                progress_cb,
+            produced_ok, missing_sessions = await finish_before_cancel(
+                asyncio.to_thread(
+                    self._produce_session_units,
+                    document,
+                    native_roster,
+                    tmp_dir / "sessions",
+                    progress_cb,
+                )
             )
             complete = produced_ok and complete
             document["data"]["exportDataComplete"] = complete
@@ -652,19 +628,20 @@ class RunExportService:
                 WORKFLOW_BUNDLE_SCHEMA_TEXT,
                 encoding="utf-8",
             )
-            await asyncio.to_thread(validate_bundle, tmp_dir)
-            await asyncio.to_thread(
-                _publish_bundle,
-                tmp_dir,
-                bundle_dir,
-                export_root / f".old-{run.run_id}-bundle",
+            await finish_before_cancel(asyncio.to_thread(validate_bundle, tmp_dir))
+            await finish_before_cancel(
+                asyncio.to_thread(
+                    _publish_bundle,
+                    tmp_dir,
+                    bundle_dir,
+                    export_root / f".old-{run.run_id}-bundle",
+                )
             )
         except OSError as e:
             # 与 zip 路径同约：写盘类失败走 503 契约，不裸 500
             await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
             raise RunExportFailedError(f"暂存或会话单元生产写盘失败：{e}") from e
-        except Exception:
-            # 不捕取消/退出类异常：本清理分支含 await，被取消的任务里会再次中断
+        except (Exception, asyncio.CancelledError):
             await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
             raise
         return complete, missing_sessions
@@ -684,7 +661,9 @@ class RunExportService:
         name = posixpath.basename(archive_name.strip()) if archive_name else ""
         archive_path = export_root / ("" if name in (".", "..") else name or f"{run_id}-bundle.zip")
         try:
-            await asyncio.to_thread(write_bundle_zip, bundle_dir, archive_path)
+            await finish_before_cancel(
+                asyncio.to_thread(write_bundle_zip, bundle_dir, archive_path)
+            )
         except OSError as e:
             # 目录包已发布不回滚：zip 是附属产物，失败走 503 约定并注明落点
             raise RunExportFailedError(f"zip 写入失败（目录包已落 {bundle_dir}）：{e}") from e
@@ -705,33 +684,30 @@ class RunExportService:
         session_members = [
             m for m in _walk_members(document) if m["kind"] == "session" and m.get("sessionId")
         ]
+        members = frozenset(m["sessionId"] for m in session_members)
+        written: dict[str, bool] = {}
         total = len(session_members)
         if progress_cb is not None:
             progress_cb(0, total)
-        ok = True
         missing: list[str] = []
         for done, member in enumerate(session_members, start=1):
             native = member["sessionId"]
-            row = native_roster.get(native)
-            try:
-                source = (
-                    resolve_roster_source(
-                        row,
-                        self._default_runtime,
-                        scan_user_homes=self._scan_user_homes,
-                    )
-                    if row
-                    else None
-                )
-            except ValueError:
-                source = None
-            if source is None or not self._write_session_unit(native, source, sessions_root):
+            if native not in written:
+                row = native_roster.get(native)
+                try:
+                    if not row or row.get("native_session_id") != native:
+                        raise ValueError("Missing or ambiguous session binding")
+                    missing.extend(self._write_session_unit(row, sessions_root, members))
+                    written[native] = True
+                except ValueError as exc:
+                    logger.warning("Unavailable session unit %s: %s", native, type(exc).__name__)
+                    written[native] = False
+                    missing.append(native)
+            if not written[native]:
                 member["location"] = None
-                missing.append(native)
-                ok = False
             if progress_cb is not None:
                 progress_cb(done, total)
-        return ok, missing
+        return not missing, list(dict.fromkeys(missing))
 
 
 # ── 校验器（结构级 + 通用语义级，零方言知识）──────────────────────

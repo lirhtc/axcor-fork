@@ -40,6 +40,42 @@ if target == "package-first":
     assert "workflow_controller.driver.codex.cli" not in sys.modules
     cls = codex.CodexCLIDriver
     assert cls is driver.CodexCLIDriver
+elif target == "context-reader":
+    from workflow_controller.core import context_reader
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    assert not any(f"{driver.__name__}.{name}" in sys.modules for name in agents)
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "snapshot"
+        for key in ("missing", "codex_cli", "dsh"):
+            assert context_reader.read_main_context(key, tmp, "sid") == 0
+            assert not context_reader.snapshot_source(key, tmp, "sid", "child", path)
+            assert not path.exists()
+        assert context_reader.read_main_context("claude_code", tmp, "sid", {"HOME": tmp}) == 0
+        assert "workflow_controller.driver.claude.transcript" in sys.modules
+        assert "workflow_controller.driver.opencode.session" not in sys.modules
+        assert "workflow_controller.driver.opencode.transcript" not in sys.modules
+elif target == "reader":
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from workflow_controller.driver.factory import get_transcript_reader
+    from workflow_controller.session.session import Session
+    from workflow_controller.config.settings import SessionConfig
+
+    for key in ("claude_cli", "claude_code", "codex_cli", "dsh", "opencode"):
+        get_transcript_reader(key)
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "projects/-work/s.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text('{"type":"user","message":{"content":"hi"}}')
+        config = SessionConfig(name="test", cwd="/work", env_overrides={"CLAUDE_CONFIG_DIR":tmp})
+        session = Session(config=config)
+        session.driver_id = "claude_cli"
+        session.native_session_id = "s"
+        assert list(get_transcript_reader("claude_cli").load(session))[0].role == "user"
+    assert "claude_agent_sdk" not in sys.modules
+    assert "workflow_controller.driver.runtime_gate" not in sys.modules
 elif target == "session-api":
     from workflow_controller.api.session_api import SessionAPI
     assert "workflow_controller.driver.runtime_gate" not in sys.modules
@@ -82,6 +118,8 @@ assert loaded == expected, loaded
         ("helpers-only", ""),
         ("package-first", "codex.cli"),
         ("session-api", ""),
+        ("context-reader", ""),
+        ("reader", ""),
         ("codex-hook", ""),
         ("ClaudeCLIDriver", "claude.cli"),
         ("ClaudeSDKDriver", "claude.sdk"),
@@ -144,3 +182,30 @@ def test_public_driver_exports_keep_their_identity() -> None:
         with pytest.raises(AttributeError) as exc:
             getattr(package, "UnknownDriver")
         assert str(exc.value) == f"module {package.__name__!r} has no attribute 'UnknownDriver'"
+
+
+def test_context_callbacks_use_only_the_reader(tmp_path, monkeypatch):
+    """未知的新驱动也只经工厂委派，保留主子身份且不解码全文。"""
+    from unittest.mock import Mock, call
+
+    from workflow_controller.core import context_reader
+    from workflow_controller.driver.transcript import TranscriptReader
+
+    reader = Mock(spec=TranscriptReader)
+    reader.read_context.return_value = 12
+    reader.snapshot.return_value = True
+    factory = Mock(return_value=reader)
+    monkeypatch.setattr(context_reader, "get_transcript_reader", factory)
+    target = tmp_path / "snapshot"
+    env = {"HOME": str(tmp_path)}
+    assert context_reader.read_main_context("new", "/w", "s", env) == 12
+    assert context_reader.read_subagent_context("new", "/w", "s", "child", env) == 12
+    assert context_reader.snapshot_main_source("new", "/w", "s", target, env)
+    assert context_reader.snapshot_source("new", "/w", "s", "child", target, env)
+    assert factory.call_args_list == [call("new")] * 4
+    assert reader.method_calls == [
+        call.read_context("/w", "s", env, parent_id=None),
+        call.read_context("/w", "child", env, parent_id="s"),
+        call.snapshot("/w", "s", target, env, parent_id=None),
+        call.snapshot("/w", "child", target, env, parent_id="s"),
+    ]

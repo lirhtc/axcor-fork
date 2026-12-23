@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -686,3 +687,25 @@ def test_dual_write_db_reads_both_schemas(tmp_path: Path) -> None:
     assert write_opencode_session(db_path, "ses_old", tmp_path / "o.jsonl") is True
     assert write_opencode_session(db_path, "ses_new", tmp_path / "n.jsonl") is True
     assert (tmp_path / "o.jsonl").read_bytes() == (tmp_path / "n.jsonl").read_bytes()
+
+
+def test_v1_orphan_subagent_stays_in_parent_version(tmp_path: Path) -> None:
+    """旧库可按父 ID 导出孤儿子行，同名 v2 子会话不能替换其正文。"""
+    path = tmp_path / "orphan.db"
+    _synthetic_subagent_db_v1(path)
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.execute("DELETE FROM session WHERE id = 'ses_parent'")
+        db.execute("INSERT INTO session(id, parent_id) VALUES('other', 'somebody_else')")
+        _create_v2_tables(db)
+        db.execute("INSERT INTO session_v2(id, parent_id) VALUES('ses_sub', 'another_parent')")
+        db.execute(
+            """INSERT INTO session_message VALUES('m2','ses_sub','user','1','1753696800000','{"text":"foreign"}')"""
+        )
+    out = tmp_path / "unit"
+    assert write_opencode_subagents(path, "ses_parent", out) == 1
+    data = json.loads((out / "subagents/ses_sub.jsonl").read_text())
+    assert data["message"]["content"] == "子代理执行"
+    assert write_opencode_subagents(path, "missing", out) == 0
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.execute("INSERT INTO session_v2(id) VALUES('ses_parent')")
+    assert write_opencode_subagents(path, "ses_parent", tmp_path / "new") == 0

@@ -76,7 +76,10 @@ def claude_config_dirs(
                 continue
     unique: dict[Path, Path] = {}
     for path in candidates:
-        unique.setdefault(path.resolve(), path)
+        try:
+            unique.setdefault(path.resolve(), path)
+        except OSError:
+            continue
     return list(unique.values())
 
 
@@ -88,17 +91,17 @@ def _is_file(path: Path) -> bool:
         return False
 
 
-def _is_safe_session_id(session_id: str) -> bool:
+def is_safe_session_id(session_id: str) -> bool:
     """会话 id 仅作单段文件名：拒绝空值、路径穿越与 glob 元字符。
 
     glob 元字符（``*`` / ``?`` / ``[``）会被后续兜底 glob 解释，须在此拦截，
     避免 ``session_id`` 成为带通配的匹配模式命中非目标会话。
     """
-    if not session_id or session_id in {".", ".."}:
+    if not session_id or not session_id.strip() or session_id in {".", ".."}:
         return False
     if Path(session_id).name != session_id:
         return False
-    return not any(ch in session_id for ch in "*?[")
+    return not any(ch in session_id for ch in "*?[\\\x00")
 
 
 @functools.lru_cache(maxsize=1)
@@ -110,7 +113,7 @@ def _cpx_capture_locations() -> dict[str, Any]:
 
 def _find_cpx_capture(session_id: str, cwd: str, env: Mapping[str, str] | None) -> Path | None:
     """按代理目录与压缩后缀的优先顺序查找 cpx 捕获。"""
-    if not _is_safe_session_id(session_id):
+    if not is_safe_session_id(session_id):
         return None
     locations = _cpx_capture_locations()
     effective_env = {**os.environ, **(env or {})}
@@ -162,7 +165,7 @@ def resolve_claude_session_path(
     scan_user_homes: bool = False,
 ) -> Path | None:
     """Prefer the requested project; accept a legacy path only when unique."""
-    if not _is_safe_session_id(session_id):
+    if not is_safe_session_id(session_id):
         return None
     config_dirs = claude_config_dirs(env, scan_user_homes=scan_user_homes)
     encoded = claude_project_key(directory)
@@ -253,6 +256,16 @@ def find_opencode_db(env: Mapping[str, str] | None = None) -> Path:
     return default_path
 
 
+def is_main_rollout(payload: dict[str, Any]) -> bool:
+    """定位与读取均排除明确标为子线程的 Codex 日志。"""
+    if payload.get("parent_thread_id"):
+        return False
+    return not any(
+        source == "subagent" or (isinstance(source, dict) and "subagent" in source)
+        for source in (payload.get("source"), payload.get("thread_source"))
+    )
+
+
 def _rollout_main_mtime(path: Path, session_id: str) -> int | None:
     """rollout 文件是会话主线程（首行 session_meta 且 id 匹配、非 subagent）时
     返回其 mtime_ns；读失败/不匹配/subagent 线程返回 None。
@@ -264,25 +277,21 @@ def _rollout_main_mtime(path: Path, session_id: str) -> int | None:
         payload = row.get("payload") if isinstance(row, dict) else None
     except (OSError, UnicodeError, json.JSONDecodeError):
         return None
-    is_unrelated_session = (
+    if (
         not isinstance(row, dict)
         or row.get("type") != "session_meta"
         or not isinstance(payload, dict)
         or payload.get("id") != session_id
-    )
-    if is_unrelated_session:
-        return None
-    thread_source = payload.get("thread_source")
-    if thread_source == "subagent" or (
-        isinstance(thread_source, dict) and "subagent" in thread_source
     ):
+        return None
+    if not is_main_rollout(payload):
         return None
     return modified_at
 
 
 def _find_codex_rollout(session_id: str, cwd: str, codex_home: str | None) -> Path:
     """Find the newest main Codex rollout in the recorded home."""
-    if not _is_safe_session_id(session_id):
+    if not is_safe_session_id(session_id):
         raise ValueError(f"Invalid Codex session id: {session_id}")
     home = Path(codex_home) if codex_home else Path(cwd).expanduser().resolve() / ".codex"
     if not home.is_absolute():
@@ -336,7 +345,7 @@ def resolve_transcript_source(
             scan_user_homes=scan_user_homes,
         )
         if path is None:
-            if not _is_safe_session_id(native_session_id):
+            if not is_safe_session_id(native_session_id):
                 return None
             path = (
                 claude_config_dirs(

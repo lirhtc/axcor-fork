@@ -27,7 +27,11 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from workflow_controller.config.settings import SessionConfig
-from workflow_controller.driver.factory import canonical_driver_id, resolve_driver_id
+from workflow_controller.driver.factory import (
+    canonical_driver_id,
+    get_transcript_reader,
+    resolve_driver_id,
+)
 from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
 from workflow_controller.support.tasks import finish_before_cancel, spawn
 
@@ -90,6 +94,8 @@ class Session:
         self.config: SessionConfig = config or SessionConfig(name=name, role=role)
         self.driver_id: str | None = None
         self.native_session_id: str | None = None
+        self.transcript_source: dict[str, str] | None = None
+        self._query_source: dict[str, str] | None = None
         self.binding_lock = asyncio.Lock()
         # 重新开始后到首个新 ID 到达前，旧 ID 仍可能随迟到的启动事件返回。
         self.retired_native_session_id: str | None = None
@@ -319,9 +325,14 @@ class Session:
             driver = self._create_driver_for_query(iteration, driver_id)
             self.driver_id = driver_id
             model, driver_env = self.prepare_model_and_env(driver)
+            if not self.native_session_id and not self.config.cli_wrapper:
+                self._query_source = self._execution_source(driver_id, driver_env)
             self._resume_next = False
             self._driver = driver
             driver_error = ""
+            binding_args: dict[str, Any] = (
+                {"provider_binding": binding} if binding is not None else {}
+            )
             stream = driver.query(
                 prompt,
                 iteration=iteration,
@@ -334,7 +345,7 @@ class Session:
                 hooks=self._driver_hooks,
                 system_prompt=self.config.system_prompt,
                 agent_name=getattr(self.config, "agent_name", "") or "",
-                **({"provider_binding": binding} if binding is not None else {}),
+                **binding_args,
             )
             async for event in stream:
                 driver_error = await self._process_query_event(event, driver_error)
@@ -357,6 +368,7 @@ class Session:
                 yield error_event
         finally:
             self._driver = None
+            self._query_source = None
 
     async def stop(self, reason: str = "user_stop") -> None:
         self.last_stop_reason = reason
@@ -475,10 +487,40 @@ class Session:
             await self.pause_event.wait()
             self.state = SessionState.RUNNING
 
+    def _execution_source(self, driver_id: str, env: dict[str, str]) -> dict[str, str] | None:
+        """在驱动接收环境时暂存位置，未知位置不阻断执行，也不在读取时补猜。"""
+        try:
+            cwd = Path(self.config.cwd).resolve()
+            path = get_transcript_reader(driver_id).query_path(cwd, {**os.environ, **env})
+            if path is not None and not path.is_symlink():
+                return {"path": str(path.resolve()), "cwd": str(cwd), "origin": "query"}
+        except (OSError, ValueError, RuntimeError):
+            logger.debug("Transcript location unavailable for %s", self.id)
+        return None
+
+    def bind_native_id(self, native_id: str, *, imported_path: Path | None = None) -> None:
+        """只把本次执行或导入的位置与首次登记的原生 ID 绑定。"""
+        source = self._query_source
+        if imported_path is not None:
+            source = {
+                "path": str(imported_path),
+                "cwd": str(Path(self.config.cwd).resolve()),
+                "origin": "import",
+            }
+        self.native_session_id = native_id
+        if source and self.driver_id:
+            self.transcript_source = {**source, "driver_id": self.driver_id, "native_id": native_id}
+
+    def clear_native_id(self) -> None:
+        """解除原生身份时同时丢弃执行和导入位置。"""
+        self.native_session_id = None
+        self.transcript_source = None
+        self._query_source = None
+
     def reset(self, *, driver_id: str | None = None) -> None:
         """重新开始时清除旧执行的进度和结局，保留会话本身的身份。"""
         self.driver_id = driver_id
-        self.native_session_id = None
+        self.clear_native_id()
         self._resume_next = False
         self._resume_reprompt = False
         self.current_iteration = 0
