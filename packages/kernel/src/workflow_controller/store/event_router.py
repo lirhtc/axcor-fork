@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -262,6 +263,18 @@ class EventStoreRouter:
 
     async def get_session(self, session_id: str) -> dict[str, Any] | None:
         return await self._store().get_session(session_id)
+
+    def read_session_binding(self, session_id: str) -> dict[str, Any] | None:
+        """只查已存身份，冷启动时也不创建 EventStore 或触发表迁移。"""
+        if not self.db_path.is_file():
+            return None
+        with closing(sqlite3.connect(f"{self.db_path.as_uri()}?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute(
+                "SELECT id, name, role, native_session_id, config_json FROM sessions WHERE id=?",
+                (session_id,),
+            ).fetchone()
+            return dict(row) if row else None
 
     def get_session_sync(self, session_id: str) -> dict[str, Any] | None:
         return self._store().get_session_sync(session_id)

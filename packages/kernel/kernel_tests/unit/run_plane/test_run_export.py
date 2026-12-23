@@ -47,7 +47,6 @@ from workflow_controller.plugin.run_export import (
     WorkflowMemberContribution,
     WorkflowRelationContribution,
 )
-from workflow_controller.transcript import TranscriptSource
 
 from tests.support import find_upward
 
@@ -195,19 +194,47 @@ async def test_codex_missing_rollout_degrades_to_missing_session(
     assert document["data"]["members"][0]["location"] is None
 
 
-def test_codex_rollout_is_copied_without_sqlite(tmp_path: Path) -> None:
-    rollout = tmp_path / "rollout-thread-1.jsonl"
-    rollout.write_text('{"type":"session_meta"}\n', encoding="utf-8")
-
-    written = getattr(RunExportService, "_write_session_unit")(
-        "thread-1",
-        TranscriptSource("codex", "codex-jsonl", rollout),
-        tmp_path / "sessions",
+async def test_codex_rollout_is_copied_without_sqlite(tmp_path: Path) -> None:
+    """由真实 Run 记录确定订阅目录，导出原件并验证直属子件。"""
+    service, store, events = _make_service(tmp_path)
+    run = await store.create("", "", kind=RunKind.CONTAINER)
+    await store.attach_session(run.run_id, "s1", role="executor")
+    config = {
+        "runtime": "claude_code",
+        "driver_id": "codex_cli",
+        "cwd": "/work",
+        "codex_subscription_home": str(tmp_path),
+    }
+    await _add_session_roster(events, "s1", "thread-1", config_json=json.dumps(config))
+    folder = tmp_path / "sessions"
+    folder.mkdir()
+    main = folder / "rollout-thread-1.jsonl"
+    main.write_text(
+        '{"type":"session_meta","payload":{"id":"thread-1","cwd":"/work"}}\n'
+        '{"type":"response_item","payload":{"type":"function_call","name":"spawn_agent","call_id":"real"}}\n'
+        '{"type":"response_item","payload":{"type":"function_call_output","call_id":"real","output":{"agent_id":"child"}}}\n'
     )
-
-    assert written is True
-    output = tmp_path / "sessions" / "thread-1.native" / "thread-1.jsonl"
-    assert output.read_text(encoding="utf-8") == '{"type":"session_meta"}\n'
+    child = folder / "rollout-child.jsonl"
+    child.write_text(
+        '{"type":"session_meta","payload":{"id":"child","parent_thread_id":"thread-1","thread_source":"subagent"}}\n'
+    )
+    result = await service.export_run(run.run_id, archive=True)
+    unit = Path(result["path"]) / "sessions/thread-1.native"
+    assert result["exportDataComplete"]
+    assert (unit / "thread-1.jsonl").read_bytes() == main.read_bytes()
+    assert (unit / "subagents/child.native.jsonl").read_bytes() == child.read_bytes()
+    data = json.loads((unit / "subagents/child.native.meta.json").read_text())["x_lake"]["data"]
+    assert (data["parentSessionId"], data["toolUseId"]) == ("thread-1", "real")
+    with zipfile.ZipFile(result["archive"]) as archive:
+        assert (
+            archive.read("sessions/thread-1.native/subagents/child.native.jsonl")
+            == child.read_bytes()
+        )
+    child.write_text(child.read_text().replace("thread-1", "elsewhere"))
+    result = await service.export_run(run.run_id)
+    assert not result["exportDataComplete"] and result["missing_sessions"] == ["child"]
+    assert not list((unit / "subagents").glob("*"))
+    assert (unit / "thread-1.jsonl").read_bytes() == main.read_bytes()
 
 
 async def test_export_bundles_schema(tmp_path: Path) -> None:
@@ -791,7 +818,7 @@ async def test_cancelled_export_propagates_and_next_export_recovers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """取消不进清理分支：CancelledError 原样透出，残留 tmp 由下次导出清理。"""
+    """取消原样透出，清理暂存目录，下次仍可导出。"""
     service, store, _ = _make_service(tmp_path)
     run = await store.create("", "", kind=RunKind.CONTAINER)
 
@@ -812,7 +839,7 @@ async def test_cancelled_export_propagates_and_next_export_recovers(
         / "export"
         / f".tmp-{run.run_id}-bundle"
     )
-    assert stale.exists()
+    assert not stale.exists()
 
     monkeypatch.undo()
     result = await service.export_run(run.run_id)
@@ -931,3 +958,64 @@ def test_tree_counts_sessions() -> None:
     assert members == 5  # workflow 成员自身也计入（s1/p1/w1/s2/s3）
     assert relations == 1
     assert sessions == 3
+
+
+async def test_locked_source_and_unreadable_child_only_mark_missing(tmp_path, monkeypatch):
+    """真实锁库、子件读失败和目标盘写失败分别走缺项或整包回滚。"""
+    import sqlite3
+    from contextlib import closing
+
+    from workflow_controller.transcript import opencode_store
+
+    service, store, events = _make_service(tmp_path)
+    run = await store.create("", "", kind=RunKind.CONTAINER)
+    dbfile = tmp_path / "busy.db"
+    project = tmp_path / "projects/-work"
+    folder = project / "parent/subagents"
+    folder.mkdir(parents=True)
+    body = '{"type":"user","sessionId":"parent","message":{"content":"ok"}}\n'
+    (project / "parent.jsonl").write_text(body)
+    for child in ("bad", "good"):
+        (folder / f"agent-{child}.jsonl").write_text(body)
+    for sid, key, env in (
+        ("parent", "claude_cli", {"CLAUDE_CONFIG_DIR": str(tmp_path)}),
+        ("locked", "opencode", {"OPENCODE_DB_PATH": str(dbfile)}),
+    ):
+        await store.attach_session(run.run_id, sid, role="executor")
+        config = json.dumps({"runtime": key, "cwd": "/work", "env_overrides": env})
+        await _add_session_roster(events, sid, sid, config_json=config)
+    monkeypatch.setattr(opencode_store, "BUSY_TIMEOUT_MS", 10)
+    original = Path.stat
+
+    def guarded(path, *args, **kwargs):
+        """不依赖执行测试的进程是否具有特权。"""
+        if path.name == "agent-bad.jsonl":
+            raise PermissionError
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", guarded)
+    with closing(sqlite3.connect(dbfile, isolation_level=None)) as db:
+        db.execute("BEGIN EXCLUSIVE")
+        result = await service.export_run(run.run_id)
+    assert not result["exportDataComplete"] and sorted(result["missing_sessions"]) == [
+        "bad",
+        "locked",
+    ]
+    bundle = Path(result["path"])
+    root = bundle / "sessions/parent.native"
+    assert (root / "parent.jsonl").read_text() == body
+    assert (root / "subagents/good.jsonl").is_file()
+    assert not (root / "subagents/bad.jsonl").exists()
+    output = Path.open
+
+    def fail_write(path, mode="r", *args, **kwargs):
+        """子件目标写失败不得被降级为来源缺失。"""
+        if path.name == "good.jsonl" and mode == "xb":
+            raise PermissionError("destination denied")
+        return output(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fail_write)
+    with pytest.raises(RunExportFailedError, match="写盘失败"):
+        await service.export_run(run.run_id)
+    assert (root / "subagents/good.jsonl").read_text() == body
+    assert not list(bundle.parent.glob(".tmp-*"))

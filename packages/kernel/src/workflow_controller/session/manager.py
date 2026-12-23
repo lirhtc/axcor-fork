@@ -74,6 +74,8 @@ class SessionPool:
         fls = session.final_loop_status.value if session.final_loop_status else None
         config = session.config.model_dump()
         config["active_seconds"] = session.active_seconds
+        if session.transcript_source is not None:
+            config["transcript_source"] = session.transcript_source
         # 旧记录没有来源线索时保留缺字段，不能将未知绑定写成显式坏值。
         if session.bound_driver_id is not None:
             config["driver_id"] = session.bound_driver_id
@@ -140,7 +142,7 @@ class SessionPool:
                     logger.debug("Ignoring stale native session ID for session %s", session.id)
                     return
                 pending = copy(session)
-                pending.native_session_id = native_id
+                pending.bind_native_id(native_id)
                 await self._commit_binding(session, pending)
                 logger.info(
                     "Captured native_session_id %s for session %s", native_id[:12], session.id[:12]
@@ -171,7 +173,10 @@ class SessionPool:
                 pending.reset(driver_id=driver_id)
             else:
                 pending.driver_id = driver_id
-                pending.native_session_id = native_session_id
+                if native_session_id is None:
+                    pending.clear_native_id()
+                else:
+                    pending.native_session_id = native_session_id
             await self._commit_binding(session, pending, fresh=fresh)
 
     async def _commit_binding(
@@ -206,7 +211,11 @@ class SessionPool:
             session.reset(driver_id=pending.driver_id)
         else:
             session.driver_id = pending.driver_id
-            session.native_session_id = pending.native_session_id
+            if pending.native_session_id is None:
+                session.clear_native_id()
+            else:
+                session.native_session_id = pending.native_session_id
+                session.transcript_source = pending.transcript_source
 
     async def create(
         self,
@@ -431,10 +440,8 @@ class SessionPool:
             return False
 
 
-def _apply_entry_fields(session: Session, entry: dict[str, Any], active_seconds: float) -> None:
+def _apply_entry_fields(session: Session, entry: dict[str, Any]) -> None:
     """entry 的运行态字段回填到 ghost session。"""
-    session.active_seconds = active_seconds
-    session.native_session_id = entry.get("native_session_id")
     session.created_at = _parse_dt(entry.get("created_at"))
     session.last_activity = _parse_dt(entry.get("last_activity"))
     session.current_iteration = entry.get("current_iteration", 0)
@@ -476,25 +483,9 @@ def _ghost_session_from_entry(
     preserve_terminal_state: bool = False,
 ) -> Session:
     """entry dict → ghost Session（config 解析、终态保留与字段回填）。"""
-    from workflow_controller.config.settings import SessionConfig
-
-    # events.db 存的是 config_json (str)，sessions.json 存的是 config (dict)
-    cfg_raw = entry.get("config_json") or entry.get("config")
-    if isinstance(cfg_raw, str):
-        cfg_raw = json.loads(cfg_raw)
-    if not isinstance(cfg_raw, dict):
-        raise ValueError("Invalid session configuration")
-    cfg_raw = cfg_raw.copy()
-    driver_id = stored_driver_id(cfg_raw, entry.get("native_session_id"))
-    cfg_raw.pop("driver_id", None)
-    active_seconds = float(cfg_raw.pop("active_seconds", 0) or 0)
-    config = SessionConfig(**cfg_raw)
-    session = Session(
-        session_id=entry["id"],
-        name=entry["name"],
-        role=entry["role"],
-        config=config,
-    )
+    config = stored_session_config(entry)
+    session = session_from_binding(entry, config)
+    session.active_seconds = float(config.get("active_seconds", 0) or 0)
     if preserve_terminal_state:
         try:
             persisted = SessionState(entry.get("state"))
@@ -507,8 +498,35 @@ def _ghost_session_from_entry(
         )
     else:
         session.state = SessionState.IDLE
-    _apply_entry_fields(session, entry, active_seconds)
-    session.driver_id = driver_id
+    _apply_entry_fields(session, entry)
+    return session
+
+
+def stored_session_config(entry: dict[str, Any]) -> dict[str, Any]:
+    """离池读取和恢复都使用同一份持久化配置与绑定规则。"""
+    config = entry.get("config_json") or entry.get("config")
+    if isinstance(config, str):
+        config = json.loads(config)
+    if not isinstance(config, dict):
+        raise ValueError("Invalid stored session configuration")
+    return {**config, "driver_id": stored_driver_id(config, entry.get("native_session_id"))}
+
+
+def session_from_binding(entry: dict[str, Any], config: dict[str, Any]) -> Session:
+    """只构造已存会话身份，读取和恢复共用，调用方决定是否加入池。"""
+    from workflow_controller.config.settings import SessionConfig
+
+    native_id = entry.get("native_session_id")
+    session = Session(
+        session_id=entry["id"],
+        name=entry["name"],
+        role=entry["role"],
+        config=SessionConfig.model_validate({"name": entry["name"], **config}),
+    )
+    session.driver_id = config["driver_id"]
+    session.native_session_id = native_id
+    if "transcript_source" in config:
+        session.transcript_source = config["transcript_source"] or {}
     return session
 
 

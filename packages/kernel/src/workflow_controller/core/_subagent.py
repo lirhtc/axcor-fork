@@ -16,9 +16,11 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from workflow_controller.session.session import Session
 
 _MAX_CONTENT_CHARS = 2000
 
@@ -44,57 +46,26 @@ def truncate_subagent_content(text: str, max_chars: int = _MAX_CONTENT_CHARS) ->
     return text
 
 
-def _output_tokens(obj: Any) -> int:
-    if not isinstance(obj, dict):
-        return 0
-    usage = obj.get("usage")
-    if isinstance(usage, dict):
-        return int(usage.get("output_tokens", 0) or 0)
-    msg = obj.get("message")
-    if isinstance(msg, dict):
-        return _output_tokens(msg)
-    return 0
-
-
-def _assistant_texts(obj: Any) -> list[str]:
-    if not isinstance(obj, dict):
-        return []
-    container = obj.get("message") if isinstance(obj.get("message"), dict) else obj
-    content = container.get("content") if isinstance(container, dict) else None
-    if isinstance(content, str):
-        return [content]
-    out: list[str] = []
-    if isinstance(content, list):
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "text":
-                out.append(str(block.get("text", "")))
-    return out
-
-
 def summarize_subagent_transcript(
     path: str,
     max_chars: int = _MAX_CONTENT_CHARS,
+    *,
+    driver_id: str | None = "claude_cli",
+    session: Session | None = None,
+    scan_user_homes: bool = False,
 ) -> tuple[int, str]:
-    """Return (total_output_tokens, truncated_assistant_text) for a transcript."""
-    if not path:
+    """按发起驱动读子代理摘要。旧的纯路径调用来自 Claude CLI 回调。"""
+    from workflow_controller.driver.factory import get_transcript_reader
+
+    if session is not None:
+        driver_id = session.bound_driver_id
+    if not path or not driver_id:
         return 0, ""
     try:
-        raw = Path(path).read_text(encoding="utf-8")
-    except OSError:
+        reader = get_transcript_reader(driver_id)
+    except ValueError:
         return 0, ""
-
-    total_tokens = 0
-    texts: list[str] = []
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        total_tokens += _output_tokens(obj)
-        texts.extend(t for t in _assistant_texts(obj) if t.strip())
-
-    content = "\n".join(texts)
+    total_tokens, content = reader.summarize_subagent(
+        Path(path), session=session, scan_user_homes=scan_user_homes
+    )
     return total_tokens, truncate_subagent_content(content, max_chars)

@@ -96,6 +96,9 @@ def _assert_binding(orch, session, driver_id, native_id):
     assert session.config.runtime == config["runtime"] == "claude_code"
     assert session.native_session_id == row["native_session_id"] == native_id
     assert session.driver_id == config["driver_id"] == driver_id
+    assert config.get("transcript_source") == session.transcript_source
+    if not native_id:
+        assert session.transcript_source is None
 
 
 async def test_direct_query_pins_the_validated_driver(monkeypatch, driver_calls):
@@ -312,6 +315,8 @@ async def test_native_registration_failure_stops_loop(tmp_path, monkeypatch, dri
         assert await orch.run_store.find_session_by_native_id("ses-old") is None
         native_id = None if failure == "roster" else "ses-old"
         assert row["native_session_id"] == session.native_session_id == native_id
+        assert json.loads(row["config_json"]).get("transcript_source") == session.transcript_source
+        assert bool(session.transcript_source) == bool(native_id)
 
         await orch.resume_session(session.id)
         assert await orch.wait_session_done(session.id, wait_timeout=5)
@@ -369,6 +374,8 @@ async def test_failed_restart_preserves_binding_until_retry(
     async with _controller(tmp_path) as orch:
         session = await _start_worker(orch, monkeypatch)
         hooks = session.driver_hooks
+        source = session.transcript_source
+        assert source and source["native_id"] == "ses-old"
         iteration, result = session.current_iteration, session.result
         store = orch.event_router.store_session
 
@@ -398,6 +405,7 @@ async def test_failed_restart_preserves_binding_until_retry(
         assert driver_calls == [(OpenCodeDriver, None)]
         assert not orch.has_running_runtime(session.id)
         assert session.driver_hooks is hooks
+        assert session.transcript_source == source
         row = orch.event_router.get_session_sync(session.id)
         assert row is not None
         assert row["state"] == session.state.value == "stopped"
