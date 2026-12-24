@@ -222,10 +222,19 @@ Stop 链路固定为：
 
 #### D 的数据协议
 
+- **共用 rollout 解析**。子线程的 `RolloutProgressReader.read_messages()` 和主会话的 `CodexCLIDriver.read_session(ctx)` 共用 `codex/rollout_parser.py`。逐条解析 `response_item`、`event_msg` 和其中的 `item_completed`，保留来源、时间、文本块、工具调用 ID、参数和结果。解析器无会话状态，不触发 Hook 或发送事件。父进程 stdout 的 `codex exec --json` 协议仍由 `cli.py` 处理。
+- **会话归属**。历史读取按首条 `session_meta` 确认当前物理文件的线程身份。复制型 fork 可包含来源线程的会话头，未声明的会话切换仍报错。子线程在发现文件和增量读取时都校验父子 ID，发现归属变化就停止该文件的监听。先过滤其他线程的记录，再推进本线程序号，外部线程的结束信号不影响当前读取。
+- **历史继承**。`CodexCLIDriver.read_session(ctx)` 定位当前文件后，由 `read_rollout()` 按 `history_base` 逐层查找同一存储目录内的物理 rollout，按从祖先到当前线程的顺序读取。每个引用只包含 `end_byte_offset` 以内、序号小于 `end_ordinal_exclusive` 的前缀。仅有 `forked_from_id` 的记录直接读取文件内的历史。附属线程按可见边界隐藏父历史。缺失、循环或越界的可见引用报错，读取不写回文件或修改运行状态。
+- **祖先文件**。在同一个 Codex home 的 `sessions` 和 `archived_sessions` 中查找物理 ID，离线提供散落文件时只查同目录。同一文件优先使用普通 JSONL，只有 `.jsonl.zst` 时按解压后的字节计算边界。Python 3.12 和 3.13 使用 `backports.zstd`，更新版本使用标准库。
+- **原生条目**。历史读取将 `item_completed` 中的推理、计划、命令、MCP、动态工具、协作工具、搜索和图片查看转换为 `RawInteraction`，同 ID 的协议记录补充参数或结果。无调用 ID 的 `function_call_output` 单独保留，避免与其他结果错误配对。以上规则限于历史读取，实时进度和 Run 导出保持原有行为。
+- **命令与工具**。`CommandExecution` 优先用 `id` 匹配调用，`exec_command_end` 和协议记录优先用 `call_id`。两条路径共用参数、文本、结果和显式状态的提取规则，支持自定义工具。命令输出依次取合并输出、`stdout`、`stderr`，缺失时用协议结果。空命令完成记录等待后续协议输出，已有的错误详情不因缺少字段而被清空。实时路径允许在缺少显式状态时从输出推断错误。
+- **历史消息**。同轮助手消息按原生 ID 识别镜像，缺少可比 ID 时按角色、正文、推理标记和通道顺序匹配。用户消息的两种通道可能使用不同的 ID。后到的镜像补充时间信息，保留独立消息及其各自用量。
+- **乱序工具记录**。历史中只有结果时保留工具行，后到的调用按同一个 ID 补齐工具名和参数。实时进度分别按调用 ID 去重调用和结果，不重发已经送出的进度块。
+- **读取与分发**。CLI 读取历史时直接调用 `codex/rollout.py` 的 `read_rollout()`，校验主线程、消除跨通道重复消息、按调用 ID 回填完整结果和用量。实时路径由 `store.py` 维护每个子线程的偏移、序号、命令结果暂存和展示长度限制，只向 `on_subagent_progress` 发送增量。两条路径各自处理坏行，进度流跳过，历史读取报告异常。启动、恢复、取消和重试均不在解析器中缓存上次会话的状态。
 - A（基础 driver）解析父 stdout 时保留 `thread.started.thread_id` 作为 parent id，并把 `collab_tool_call` 归一为内部事实回调给调用方：`spawn(child_ids, parent_id)`、`wait(states)`、`close(states)`。该回调只传数据，也不把 collab tool 混入主 transcript。首个 `thread.started` 只用于初始化 parent id，后续子线程事件不得覆盖它。
 - D 根据本次 invocation 的 `CODEX_HOME` 查找 `sessions/**/rollout-*-{child_thread_id}.jsonl`。文件在 spawn 事件后可能延迟创建，monitor 需按短间隔重试并设置上限；找到后必须读取首行 `session_meta`，校验 `payload.id == child_thread_id` 且 `payload.parent_thread_id == parent_thread_id`。
 - rollout 读取维护每个文件的字节 offset，只消费完整换行，用 `ordinal` 去重；长工具输出不得走 `StreamReader.readline()`，必须沿用 chunk + 手工切行策略。
-- 进度块归一为现有 subagent messages 协议：`response_item.function_call` → `tool_use`；`event_msg.item_completed.CommandExecution` 与 `response_item.function_call_output` → `tool_result`（按调用 id 去重：`function_call_output` 用 `call_id` 字段，`CommandExecution` 用其 `id` 字段——当前版本即调用 id；命令的 `failed` / `declined` / 非零退出码为失败，状态缺失时为未知；命令输出缺席时按输出内容兜底，其他工具可识别结构化 `error`，其余失败态标记为未知）；`AgentMessage` → `text`；reasoning 的 content 缺失时用 summary → `thinking`。所有输出进入事件流前截断，避免大命令结果污染 Dashboard 和 EventStore。
+- 进度块仍使用 `tool_use`、`tool_result`、`text` 和 `thinking`。同一调用只发一次结果。`task_complete`、`turn_aborted` 或正常 Stop、wait、close 的最后一批读完时，释放已经收到的命令结果。取消查询时不补发。长输出只在进入进度流时截断。
 
 #### D 的状态机与并发
 
@@ -241,7 +250,7 @@ Stop 链路固定为：
 #### D 的施工路线
 
 1. 固化协议 fixture：把 Codex CLI `0.166.0` 实测的父 `collab_tool_call` 事件、子 `session_meta`、function call、CommandExecution、function output、AgentMessage 与 `task_complete` 样例固化为内联测试夹具；解析器对 schema 变化 fail-open 并记录 debug，不让主 query 失败。
-2. 实现 `codex/store.py` 纯读层：rollout 精确查找、首行 meta 校验、字节 offset tail、完整 JSONL 行解析、`ordinal/call_id` 去重与进度块归一；不写、不删除、不移动 Codex 文件。
+2. `codex/store.py` 负责 rollout 查找、首行归属校验、字节偏移尾读、`ordinal/call_id` 去重与进度块组装。完整行交给共用解析器，原始文件始终只读。
 3. 扩展 A 的数据回调：父 stdout parser 识别 `thread.started` 与 `collab_tool_call`，把 parent id 和 spawn/wait/close 事实交给注入的 observer；observer 缺失时行为保持现状，主事件翻译不回归。
 4. 实现 monitor 编排：按 spawn child id 启动文件查找与 tail task，维护 `discovered/active/completed` 状态、B start 对账缓冲、stop 对账和 query 结束清理；progress 只调用 `DriverHooks.on_subagent_progress`。
 5. 补齐并发与生命周期测试：两个 Codex session 共享 `CODEX_HOME` 时，在时限内等待两个会话各自收到进度，再关停监视器并核对事件归属。rollout 延迟创建、start 晚于进度、stop 晚于 `task_complete`、resume 历史文件、大输出截断、query cancel 均有断言。

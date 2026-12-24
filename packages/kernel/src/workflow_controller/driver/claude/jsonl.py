@@ -27,6 +27,7 @@ from datetime import UTC
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from workflow_controller.driver._transcript_paths import iter_jsonl
 from workflow_controller.driver.transcript_types import RawInteraction, TokenUsage, ToolCallInfo
 
 logger = logging.getLogger(__name__)
@@ -239,12 +240,9 @@ def _infer_latencies(result: list[RawInteraction]) -> None:
                 r.time_info["completed"] = next_ts
 
 
-def read_session(file_path: str, session_id: str) -> list[RawInteraction]:
-    """Read a claude-code .jsonl session file → RawInteraction[]."""
-    if not file_path or not Path(file_path).exists():
-        return []
-
-    lines = _parse_jsonl(file_path)
+def read_session(file_path: str, session_id: str, *, strict: bool = False) -> list[RawInteraction]:
+    """新入口使用统一的 JSONL 加载方式，原调用保留文件读取失败时的空列表。"""
+    lines = list(iter_jsonl(Path(file_path))) if strict else _parse_jsonl(file_path)
     if not lines:
         return []
 

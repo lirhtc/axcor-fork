@@ -53,6 +53,7 @@ from workflow_controller.driver.codex import CodexCLIDriver
 from workflow_controller.driver.codex.hooks import CodexHookConfigWriter
 from workflow_controller.driver.hooks import DriverHooks
 from workflow_controller.driver.protocol import SubscriptionBinding
+from workflow_controller.driver.transcript_types import TranscriptContext
 from workflow_controller.hooks.server import HookServer
 from workflow_controller.session.session import Session, SessionState
 
@@ -215,6 +216,14 @@ async def test_real_codex_with_mock_api_streams_events(
     usage = step_finish_events[0].data.get("usage", {})
     assert usage.get("input_tokens") == 3
     assert usage.get("output_tokens") == 2
+
+    # 用运行时返回的原生 ID 读取真实 rollout，镜像消息和用量只出现一次。
+    ctx = TranscriptContext(
+        driver_id="codex_cli", native_session_id=events[1].data["session_id"], cwd=str(tmp_path)
+    )
+    history = CodexCLIDriver.read_session(ctx)
+    assert [row.content for row in history if row.role == "assistant" and row.content] == ["OK"]
+    assert sum(row.usage.total for row in history if row.usage) == 5
 
     assert len(mock_server.requests) >= 1
     request = mock_server.requests[0]

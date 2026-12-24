@@ -12,18 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""按环境变量、配置文件和数据目录定位 OpenCode 转录库。"""
+"""定位 OpenCode 转录库，按原生会话 ID 只读查询历史。"""
 
 from __future__ import annotations
 
 import json
 import logging
 import os
+from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+    from workflow_controller.driver.transcript_types import RawInteraction, TranscriptContext
 
 logger = logging.getLogger(__name__)
 
@@ -103,3 +106,15 @@ def find_opencode_db(env: Mapping[str, str] | None = None) -> Path:
     default_path = Path.home() / ".local/share/opencode/opencode.db"
     logger.debug("opencode 数据库用默认路径：%s", default_path)
     return default_path
+
+
+def read_session(ctx: TranscriptContext) -> list[RawInteraction]:
+    """在同一只读快照中查询一次原生会话，文件或会话缺失时抛错。"""
+    from workflow_controller.driver.opencode import db_reader
+
+    path = ctx.source_path or find_opencode_db(ctx.env)
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    with closing(db_reader.open_ro(path)) as db:
+        db.execute("BEGIN")
+        return db_reader.read_session(db, ctx.native_session_id, require_session=True)

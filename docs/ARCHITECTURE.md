@@ -371,7 +371,12 @@ sequenceDiagram
 - 转录源路由通过 Pydantic 校验 HTTP 响应，OpenAPI 以 `ok: true` 和 `ok: false` 声明两种 HTTP 200 响应体及各自的必填字段。
 - **转录源错误边界**：`locate_transcript_source()` 将会话不存在、原生 ID 未登记、存储配置损坏（例如 `env_overrides` 不是字典）及文件缺失等业务失败转换为 `ok:false` 响应。SQLite 锁忙等基础设施故障由 HTTP 层返回 500。
 - **定位时机与状态**：会话创建时将配置写入 `sessions` 表，驱动取得原生 ID 后的持久化仍由会话生命周期负责。启动恢复、执行或结束后均在查询时检查文件是否存在。查询只读，成功、失败、取消和重试均无会话状态或池驻留变更。配置为 `cli_wrapper="cpx"` 时，在 `CANNBOT_PROXY_DIR`、有效 home 和服务进程 home 的 Insight 捕获目录中依次查找 `cpx-<原生 ID>.jsonl` 及其 gzip、7z 版本，按捕获格式返回 `claude-jsonl`，捕获缺失直接返回业务失败。
-- **转录模块归属**：本次迁移只调整代码位置与导入路径，保留查找顺序、日志格式和会话生命周期。`SessionAPI.locate_transcript_source()` 将原生 ID 和会话配置传给 `driver.transcript.resolve_transcript_source()`。该函数优先定位 cpx 捕获，否则调用 `driver/claude/transcript.py`、`driver/codex/transcript.py` 或 `driver/opencode/transcript.py` 定位原生记录，返回 `TranscriptSource` 供 API 检查文件。Run 导出通过同模块的 `resolve_roster_source()` 读取会话配置并定位原生记录。
+- **读取会话正文**时只需向 `api.session.read_transcript(session_id)` 或 `services.read_transcript(session_id)` 传入 Axcor ID。同步返回单个会话有序的 `list[RawInteraction]`，工具结果按调用 ID 关联。异步插件可用 `await asyncio.to_thread(services.read_transcript, session_id)`。
+- **会话管理层**从内存池或已保存的会话行取得绑定与定位配置，交给 `TranscriptManager.read_session(ctx)`。管理器优先处理 cpx 捕获，否则工厂按保存的 `driver_id` 惰性取得驱动类，调用 `Driver.read_session(ctx)`。Claude CLI 与 SDK 共用 JSONL 解析，Codex 读取主线程 rollout，OpenCode 按原生 ID 只读查询 v2 或 v1 表，DSH 抛出 `NotImplementedError`。离线调用可在 `TranscriptContext` 中指定 `source_path`。读取 gzip 使用标准库，7z 需要本机的 `7zz`、`7z` 或 `bsdtar`，只解码压缩包内同名 JSONL。
+- **启动和恢复时**不预读历史。首次登记、换绑和重置仍由 `SessionPool.register_native_id()` 和 `save_binding()` 持久化。每次查询只使用一次读取的绑定，原生 ID 未就绪或已重置时不读取旧记录。成功、失败、取消和重试均不启动 Driver、不恢复池驻留、不写会话状态。
+- **读取范围**限于统一入口和原生数据源接入。Claude 和 OpenCode 沿用原有的消息合并、工具状态、时间戳、用量计算和字段缺省行为。新增的可选字段由能提供相应信息的读取器填充。新入口对缺失来源或会话报错，空会话返回 `[]`，尚未写完的 JSONL 末行留到下次读取。
+- **JSONL 文件边界**。离线指定的文件缺失时抛出 `FileNotFoundError`。7z 归档内同名成员为空时按空文件读取，缺少该成员时报错。未换行的末条记录若截断在数字或 Unicode 转义中间，保留前面已完成的记录。已换行的坏记录和无法通过追加修复的语法错误仍报告行号。
+- **原有定位与导出协议保持不变**。`SessionAPI.locate_transcript_source()` 仍只返回原生记录位置，Run 导出保留 `resolve_roster_source()` 和原生会话单元。插件自行决定何时消费事件或转录。读取正文不负责写入、恢复执行或检查点管理。
 - Claude JSONL 读取归 `driver/claude/jsonl.py`。OpenCode 数据库读取、只读查询和转出 Claude JSONL 分别归 `driver/opencode/` 下的 `db_reader.py`、`store.py` 和 `claude_jsonl_out.py`。共享消息类型归 `driver/transcript_types.py`。插件经 `support.transcript` 使用 Claude 路径定位和 OpenCode 只读工具。
 - `resources/cpx_capture_locations.json` 随内核包分发，记录 cpx 的目录约定及历史兼容名称，供 `driver.transcript` 读取；文件只读一次并经 `functools.lru_cache` 缓存。
 - **Claude Stop 后台任务判定**：CLI 与 SDK 保留 Stop hook 请求里的 `background_tasks` 快照；运行中任务非空时放行 Stop，不调用 reviewer。快照为空时照常审查；旧版运行时没有该字段时，沿用 SubagentStart/Stop 运行中名单。事件记录只存任务 ID、类型与状态，不存命令正文。该快照覆盖后台 shell 与子代理；Bash 超时转后台若被 Claude 登记为运行中 shell，也走同一判断。子代理跟踪仍供其他生命周期消费者使用。
