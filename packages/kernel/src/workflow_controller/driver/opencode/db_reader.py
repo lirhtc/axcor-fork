@@ -24,7 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from workflow_controller.driver.transcript_types import (
     RawInteraction,
@@ -33,12 +33,15 @@ from workflow_controller.driver.transcript_types import (
     ToolCallInfo,
 )
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
 logger = logging.getLogger(__name__)
 
 
-def _open_ro(db_path: str) -> sqlite3.Connection:
+def open_ro(db_path: Path) -> sqlite3.Connection:
     """以只读模式打开 opencode 数据库。"""
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -144,7 +147,9 @@ def _subagent_name_from_title(title: str | None) -> str | None:
 # ── v1/v2 双轨：先归一为同构的消息行，再共用装配 ──────────────────
 
 
-def read_session(db: sqlite3.Connection, session_id: str) -> list[RawInteraction]:
+def read_session(
+    db: sqlite3.Connection, session_id: str, *, require_session: bool = False
+) -> list[RawInteraction]:
     """读会话消息 → RawInteraction[]。
 
     v2 优先：opencode ≥2.0.26 的 --standalone 会话只写
@@ -159,13 +164,15 @@ def read_session(db: sqlite3.Connection, session_id: str) -> list[RawInteraction
         )
         rows = _v2_message_rows(db, session_id)
     else:
-        if not _table_exists(db, "session"):
-            return []
-        v1_row = db.execute(
-            "SELECT parent_id, title FROM session WHERE id = ?",
-            (session_id,),
-        ).fetchone()
+        v1_row = None
+        if _table_exists(db, "session"):
+            v1_row = db.execute(
+                "SELECT parent_id, title FROM session WHERE id = ?",
+                (session_id,),
+            ).fetchone()
         if v1_row is None:
+            if require_session:
+                raise ValueError(f"OpenCode session not found: {session_id}")
             return []
         is_subagent, subagent_name = (
             bool(v1_row["parent_id"]),

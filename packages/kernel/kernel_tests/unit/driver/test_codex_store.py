@@ -73,6 +73,93 @@ def record(ordinal: int, record_type: str, payload: dict[str, Any]) -> bytes:
     )
 
 
+@pytest.fixture
+async def active_child(tmp_path):
+    """启动一个已收到 Start 的子线程，收集真实尾读任务发出的进度块。"""
+    progress = []
+
+    async def on_progress(_session_id, data):
+        """合并多次轮询的消息，避免依赖批次边界。"""
+        progress.extend(data["messages"])
+
+    path = write_rollout(tmp_path, CHILD_ID, PARENT_ID, b"")
+    monitor = SubagentProgressMonitor(
+        hooks=DriverHooks(session_id="sid", on_subagent_progress=on_progress),
+        session_id="sid",
+        codex_home=tmp_path,
+        poll_interval=0.01,
+    )
+    await monitor.handle_fact({"kind": "parent_started", "parent_id": PARENT_ID})
+    await monitor.notify_subagent_started(CHILD_ID)
+    await monitor.handle_fact({"kind": "collab", "tool": "spawn_agent", "child_ids": [CHILD_ID]})
+    try:
+        yield monitor, path, progress
+    finally:
+        await monitor.finish()
+
+
+@pytest.mark.asyncio
+async def test_foreign_events_cannot_consume_ordinals_or_stop_child(active_child):
+    """其他线程的消息和完成信号不占用本线程序号，也不阻断下一批。"""
+    monitor, path, progress = active_child
+    foreign = {"type": "AgentMessage", "thread_id": "other", "content": "foreign"}
+    with path.open("ab") as stream:
+        stream.write(record(1, "event_msg", {"type": "item_completed", "item": foreign}))
+        stream.write(record(1, "response_item", {"type": "reasoning", "content": "first"}))
+        stream.write(record(3, "event_msg", {"type": "task_complete", "thread_id": "other"}))
+    await wait_until(lambda: bool(progress))
+    assert progress == [{"type": "thinking", "text": "first"}]
+    with path.open("ab") as stream:
+        stream.write(record(2, "response_item", {"type": "reasoning", "content": "second"}))
+        stream.write(record(3, "event_msg", {"type": "task_complete"}))
+    await wait_until(lambda: monitor._children[CHILD_ID].is_completed)
+    assert [m["text"] for m in progress] == ["first", "second"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["id", "parent_thread_id"])
+async def test_monitor_stops_at_changed_rollout_owner(active_child, field):
+    """第二个会话头即便重置了序号，也必须阻止转发后续无标记消息。"""
+    monitor, path, progress = active_child
+    meta = {"id": CHILD_ID, "parent_thread_id": PARENT_ID}
+    meta[field] = "other"
+    with path.open("ab") as stream:
+        stream.write(record(1, "response_item", {"type": "reasoning", "content": "own"}))
+        stream.write(record(0, "session_meta", meta))
+        stream.write(record(2, "response_item", {"type": "reasoning", "content": "foreign"}))
+    child = monitor._children[CHILD_ID]
+    await wait_until(lambda: child.is_completed or len(progress) > 1)
+    assert progress == [{"type": "thinking", "text": "own"}]
+    assert child.is_completed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signal", ["stop", "wait", "close", "turn_aborted"])
+async def test_terminal_signal_flushes_pending_command_once(active_child, signal):
+    """不依赖 task_complete，完成尾读时也要发送唯一的协议结果。"""
+    monitor, path, progress = active_child
+    call = {"type": "function_call", "call_id": "cmd", "name": "exec_command"}
+    output = {"type": "function_call_output", "call_id": "cmd", "output": "fallback"}
+    with path.open("ab") as stream:
+        stream.write(record(1, "response_item", call) + record(2, "response_item", output))
+    await wait_until(lambda: bool(progress))
+    assert [m["type"] for m in progress] == ["tool_use"]
+    if signal == "stop":
+        await monitor.notify_subagent_stopped(CHILD_ID)
+    elif signal == "turn_aborted":
+        with path.open("ab") as stream:
+            stream.write(record(3, "event_msg", {"type": "turn_aborted"}))
+    else:
+        await monitor.handle_fact(
+            {"kind": "collab", "tool": signal, "states": {CHILD_ID: "completed"}}
+        )
+    await wait_until(lambda: monitor._children[CHILD_ID].is_completed)
+    await monitor.notify_subagent_stopped(CHILD_ID)
+    assert progress[1:] == [
+        {"type": "tool_result", "tool_use_id": "cmd", "content": "fallback", "is_error": None}
+    ]
+
+
 @pytest.mark.asyncio
 async def test_monitor_buffers_until_start_then_streams_and_completes(tmp_path):
     progress: list[tuple[str, list[dict[str, Any]]]] = []
@@ -758,3 +845,40 @@ def test_reader_uses_command_output_as_fallback():
 
     messages = reader.read_messages(lines)
     assert messages[-1]["is_error"] is True
+
+
+def test_reader_tracks_ordinals_for_unhandled_records():
+    """未知记录也推进进度序号，后续批次不重放旧消息。"""
+    reader = RolloutProgressReader()
+    assert reader.read_messages([record(3, "other", {})]) == []
+    thought = {"type": "reasoning", "content": "plan"}
+    assert reader.read_messages([record(2, "response_item", thought)]) == []
+    assert reader.read_messages([record(4, "response_item", thought)]) == [
+        {"type": "thinking", "text": "plan"}
+    ]
+
+
+def test_reader_keeps_command_identity_and_stderr_across_batches():
+    """命令完成用 item.id 对齐，空合并输出保留 stderr，收尾不重复发暂存结果。"""
+    reader = RolloutProgressReader()
+    call = {"type": "function_call", "call_id": "cmd", "name": "exec_command"}
+    fallback = {"type": "function_call_output", "call_id": "cmd", "output": "fallback"}
+    reader.read_messages([record(1, "response_item", call), record(2, "response_item", fallback)])
+    item = {
+        "type": "CommandExecution",
+        "id": "cmd",
+        "call_id": "other",
+        "status": "FAILED",
+        "aggregated_output": "",
+        "stderr": "permission denied",
+    }
+    complete = record(3, "event_msg", {"type": "item_completed", "item": item})
+    assert reader.read_messages([b"{bad}", complete]) == [
+        {
+            "type": "tool_result",
+            "tool_use_id": "cmd",
+            "content": "permission denied",
+            "is_error": True,
+        }
+    ]
+    assert reader.read_messages([record(4, "event_msg", {"type": "task_complete"})]) == []

@@ -93,6 +93,7 @@ def resolve_transcript_source(
     scan_user_homes: bool = False,
     codex_subscription_home: str | None = None,
     cli_wrapper: str = "",
+    source_path: Path | None = None,
 ) -> TranscriptSource | None:
     """按 runtime 或 cpx 包装定位转录源；runtime 不明或无原生会话 ID 返回 None。
 
@@ -101,24 +102,24 @@ def resolve_transcript_source(
     if not native_session_id:
         return None
     if cli_wrapper == "cpx":
-        capture = _find_cpx_capture(native_session_id, cwd, env)
+        capture = source_path or _find_cpx_capture(native_session_id, cwd, env)
         if capture is None:
             raise ValueError(f"cpx capture file not found for session {native_session_id}")
         return TranscriptSource("claude-code", "claude-jsonl", capture)
     if runtime in _CLAUDE_RUNTIMES:
-        path = resolve_claude_transcript_path(
+        path = source_path or resolve_claude_transcript_path(
             native_session_id, cwd, env, scan_user_homes=scan_user_homes
         )
         if path is None:
             return None
         return TranscriptSource("claude-code", "claude-jsonl", path)
     if runtime == "opencode":
-        return TranscriptSource("opencode", "opencode-db", find_opencode_db(env))
+        return TranscriptSource("opencode", "opencode-db", source_path or find_opencode_db(env))
     if runtime == "codex_cli":
         return TranscriptSource(
             "codex",
             "codex-jsonl",
-            find_codex_rollout(native_session_id, cwd, codex_subscription_home),
+            source_path or find_codex_rollout(native_session_id, cwd, codex_subscription_home),
         )
     return None
 

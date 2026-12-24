@@ -19,16 +19,20 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 from workflow_controller.driver.claude.transcript import resolve_claude_session_path
+from workflow_controller.driver.opencode import db_reader
 from workflow_controller.driver.opencode.claude_jsonl_out import (
     write_opencode_session,
     write_opencode_subagents,
 )
 from workflow_controller.driver.transcript import resolve_roster_source, resolve_transcript_source
+from workflow_controller.driver.transcript_manager import TranscriptManager
+from workflow_controller.driver.transcript_types import TranscriptContext
 
 
 def _create_v1_tables(conn: sqlite3.Connection) -> None:
@@ -675,6 +679,28 @@ def test_v1_v2_tracks_byte_equivalent(tmp_path: Path) -> None:
     assert write_opencode_session(v1_db, "ses_x", out_v1) is True
     assert write_opencode_session(v2_db, "ses_x", out_v2) is True
     assert out_v1.read_bytes() == out_v2.read_bytes()
+
+
+def test_opencode_driver_reuses_existing_reader(tmp_path: Path) -> None:
+    """新入口按原生 ID 选会话，v1 和 v2 的输出与已有读取器逐字段一致。"""
+    path = tmp_path / "OpenCode #1.db"
+    _synthetic_opencode_db(path, "v1")
+    _synthetic_opencode_db_v2(path, "v2")
+    with closing(sqlite3.connect(path)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("INSERT INTO session (id) VALUES ('empty')")
+        db.commit()
+        for sid in ("v1", "v2", "empty", "missing"):
+            ctx = TranscriptContext(
+                driver_id="opencode", native_session_id=sid, env={"OPENCODE_DB_PATH": str(path)}
+            )
+            expected = db_reader.read_session(db, sid)
+            if sid == "missing":
+                assert expected == []
+                with pytest.raises(ValueError, match="missing"):
+                    TranscriptManager.read_session(ctx)
+            else:
+                assert TranscriptManager.read_session(ctx) == expected
 
 
 def test_dual_write_db_reads_both_schemas(tmp_path: Path) -> None:

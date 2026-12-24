@@ -18,11 +18,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
-import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from workflow_controller.driver.codex.rollout_parser import (
+    RolloutItem,
+    ToolResult,
+    belongs_to_thread,
+    content_text,
+    decode_record,
+    infer_output_error,
+    json_text,
+    parse_record,
+)
 
 if TYPE_CHECKING:
     from workflow_controller.driver.hooks import DriverHooks
@@ -67,16 +76,14 @@ def rollout_meta_matches(
     """校验首行会话归属，避免并发与历史 rollout 误配。"""
     try:
         with path.open("rb") as file:
-            first_line = file.readline()
-        record = json.loads(first_line)
-    except (OSError, json.JSONDecodeError):
+            item = parse_record(decode_record(file.readline()))
+    except (OSError, ValueError):
         return False
-    payload = record.get("payload", {})
     return (
-        record.get("type") == "session_meta"
-        and isinstance(payload, dict)
-        and payload.get("id") == child_thread_id
-        and payload.get("parent_thread_id") == parent_thread_id
+        item is not None
+        and item.channel == "session_meta"
+        and item.data.get("id") == child_thread_id
+        and item.data.get("parent_thread_id") == parent_thread_id
     )
 
 
@@ -87,197 +94,129 @@ def truncate_text(text: str) -> str:
     return text[:OUTPUT_TEXT_LIMIT] + "…[截断]"
 
 
-def _record_payload(record: dict[str, Any]) -> dict[str, Any]:
-    """读取记录 payload，非字典时返回空。"""
-    payload = record.get("payload", {})
-    return payload if isinstance(payload, dict) else {}
-
-
-def _content_blocks_text(content: Any) -> str:
-    """拼接内容块里的文本。"""
-    if isinstance(content, str):
-        return content
-    if not isinstance(content, list):
-        return ""
-    parts: list[str] = []
-    for block in content:
-        if isinstance(block, dict) and block.get("text"):
-            parts.append(str(block["text"]))
-    return "\n".join(parts)
-
-
-def _function_output_status(text: str, *, is_command: bool) -> bool | None:
-    """从真实输出内容推断失败态，无法判定时返回未知。"""
-    if is_command:
-        match = re.search(r"Process exited with code (-?\d+)", text)
-        if match is not None:
-            return int(match.group(1)) != 0
-    for line in text.splitlines():
-        try:
-            output = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(output, dict) and output.get("error") is not None:
-            return True
-    return None
-
-
 class RolloutProgressReader:
     """把 rollout 增量行归一为子代理进度消息。"""
 
-    def __init__(self) -> None:
+    def __init__(
+        self, child_thread_id: str | None = None, parent_thread_id: str | None = None
+    ) -> None:
+        self._thread_id = child_thread_id
+        self._parent_id = parent_thread_id
         self.last_ordinal = -1
         self.task_completed = False
         self._result_ids: set[str] = set()
-        self._command_call_ids: set[str] = set()
-        self._pending_command_outputs: dict[str, dict[str, Any]] = {}
+        self._tool_names: dict[str, str] = {}
+        self._pending_command_outputs: dict[str, ToolResult] = {}
 
-    def read_messages(self, lines: list[bytes]) -> list[dict[str, Any]]:
+    def read_messages(self, lines: list[bytes], *, final: bool = False) -> list[dict[str, Any]]:
         """按序消费完整 JSONL 行并去重，返回新增进度消息。"""
+        if self.task_completed:
+            return []
         messages: list[dict[str, Any]] = []
         for raw_line in lines:
             try:
-                record = json.loads(raw_line)
-            except json.JSONDecodeError:
+                record = decode_record(raw_line)
+                if not belongs_to_thread(record, self._thread_id):
+                    continue
+                # 会话切换可能重置序号，必须先验证归属。
+                if record.get("type") == "session_meta":
+                    meta = record.get("payload")
+                    if not self._matches_owner(meta):
+                        self.task_completed = True
+                        break
+                    continue
+                if self._seen(record):
+                    continue
+                item = parse_record(record)
+            except ValueError:
                 logger.debug("忽略无法解析的 rollout 行: %r", raw_line[:120])
                 continue
-            if not isinstance(record, dict) or self._seen(record):
-                continue
-            messages.extend(self._record_messages(record))
-        if self.task_completed and self._pending_command_outputs:
-            self._result_ids.update(self._pending_command_outputs)
-            messages.extend(self._pending_command_outputs.values())
+            if item is not None:
+                messages.extend(self._record_messages(item))
+        if final or self.task_completed:
+            self.task_completed = True
+            for call_id, result in self._pending_command_outputs.items():
+                messages.append(self._tool_result(call_id, result))
             self._pending_command_outputs.clear()
         return messages
+
+    def _matches_owner(self, meta: Any) -> bool:
+        """独立读取时从首行取得归属，监视器读取时使用已发现的父子 ID。"""
+        if not isinstance(meta, dict) or not meta.get("id"):
+            return False
+        if self._thread_id is None:
+            self._thread_id = meta["id"]
+            self._parent_id = meta.get("parent_thread_id")
+        return meta["id"] == self._thread_id and meta.get("parent_thread_id") == self._parent_id
 
     def _seen(self, record: dict[str, Any]) -> bool:
         """按 ordinal 去重历史记录。"""
         ordinal = record.get("ordinal")
-        if not isinstance(ordinal, int):
+        if type(ordinal) is not int:
             return False
         if ordinal <= self.last_ordinal:
             return True
         self.last_ordinal = ordinal
         return False
 
-    def _record_messages(self, record: dict[str, Any]) -> list[dict[str, Any]]:
-        """按记录类型归一为进度消息。"""
-        record_type = str(record.get("type") or "")
-        payload = _record_payload(record)
-        if record_type == "response_item":
-            return self._response_item_messages(payload)
-        if record_type == "event_msg":
-            return self._event_messages(payload)
-        return []
-
-    def _response_item_messages(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
-        """归一 response_item 记录。"""
-        payload_type = str(payload.get("type") or "")
-        if payload_type == "function_call":
-            call_id = str(payload.get("call_id") or payload.get("id") or "")
-            if str(payload.get("name") or "") == "exec_command":
-                self._command_call_ids.add(call_id)
-            tool_input: Any = payload.get("arguments")
-            if isinstance(tool_input, str):
-                try:
-                    tool_input = json.loads(tool_input)
-                except json.JSONDecodeError:
-                    tool_input = {"arguments": tool_input}
-            if not isinstance(tool_input, dict):
-                tool_input = {"arguments": tool_input}
-            return [
-                {
-                    "type": "tool_use",
-                    "name": str(payload.get("name") or ""),
-                    "id": call_id,
-                    "input": tool_input,
-                }
-            ]
-        if payload_type == "function_call_output":
-            call_id = str(payload.get("call_id") or payload.get("id") or "")
-            is_command = call_id in self._command_call_ids
-            output = payload.get("output")
-            content = output if isinstance(output, str) else _content_blocks_text(output)
-            is_error = _function_output_status(content, is_command=is_command)
-            if call_id in self._command_call_ids:
-                if call_id not in self._result_ids:
-                    self._pending_command_outputs[call_id] = {
-                        "type": "tool_result",
-                        "tool_use_id": call_id,
-                        "content": truncate_text(content),
-                        "is_error": is_error,
-                    }
+    def _record_messages(self, item: RolloutItem) -> list[dict[str, Any]]:
+        """选择进度通道，避免重复发送镜像消息。"""
+        if item.is_tool_call or item.is_tool_result:
+            call_id = item.call_id
+            if not isinstance(call_id, str) or not call_id:
                 return []
-            return self._tool_result(
-                call_id,
-                truncate_text(content),
-                is_error=is_error,
-            )
-        if payload_type == "reasoning":
-            text = _content_blocks_text(payload.get("content"))
-            if not text.strip():
-                text = _content_blocks_text(payload.get("summary"))
-            if text.strip():
-                return [{"type": "thinking", "text": truncate_text(text)}]
-        return []
-
-    def _event_messages(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
-        """归一 event_msg 记录。"""
-        payload_type = str(payload.get("type") or "")
-        if payload_type == "task_complete":
+            if item.is_tool_call:
+                if call_id in self._tool_names:
+                    return []
+                name = item.tool_name
+                self._tool_names[call_id] = name
+                return [
+                    {"type": "tool_use", "name": name, "id": call_id, "input": item.input_dict()}
+                ]
+            if call_id in self._result_ids:
+                return []
+            return self._output_messages(call_id, item.tool_result())
+        if (item.channel, item.kind) in (
+            ("response_item", "reasoning"),
+            ("item_completed", "AgentMessage"),
+        ) and (text := item.text):
+            kind = "thinking" if item.kind == "reasoning" else "text"
+            return [{"type": kind, "text": truncate_text(text)}]
+        if item.channel == "event_msg" and item.kind in ("task_complete", "turn_aborted"):
             self.task_completed = True
-            return []
-        if payload_type != "item_completed":
-            return []
-        item = payload.get("item", {})
-        if not isinstance(item, dict):
-            return []
-        item_type = str(item.get("type") or "")
-        if item_type == "CommandExecution":
-            exit_code = item.get("exit_code")
-            status = str(item.get("status") or "").lower()
-            if status in {"failed", "declined"} or exit_code not in (None, 0, "0"):
-                is_error = True
-            elif status == "completed" or exit_code in (0, "0"):
-                is_error = False
-            else:
-                is_error = None
-            content = str(
-                item.get("aggregated_output") or item.get("stdout") or item.get("stderr") or ""
-            )
-            call_id = str(item.get("id") or "")
-            messages = self._tool_result(
-                call_id,
-                truncate_text(content),
-                is_error=is_error,
-            )
-            self._pending_command_outputs.pop(call_id, None)
-            return messages
-        if item_type == "AgentMessage":
-            text = _content_blocks_text(item.get("content"))
-            if text.strip():
-                return [{"type": "text", "text": truncate_text(text)}]
         return []
 
-    def _tool_result(
-        self,
-        call_id: str,
-        content: str,
-        *,
-        is_error: bool | None,
-    ) -> list[dict[str, Any]]:
-        """按 call_id 去重工具结果。"""
-        if not call_id or call_id in self._result_ids:
+    def _output_messages(self, call_id: str, result: ToolResult) -> list[dict[str, Any]]:
+        """协议输出等待命令完成，空命令结果也要等协议补齐，收尾时释放未配对项。"""
+        is_command = self._tool_names.get(call_id) == "exec_command"
+        content = content_text(result.output) or json_text(result.output)
+        if content is not None:
+            if not result.command and result.state == "unknown":
+                failed = infer_output_error(content, is_command=is_command)
+                if failed is not None:
+                    result.state = "error" if failed else "completed"
+            result.output = truncate_text(content)
+        pending = self._pending_command_outputs.pop(call_id, None)
+        paired = pending is not None and pending.command != result.command
+        if pending:
+            result = result.merge(pending)
+        if not paired and (
+            (is_command and (not result.command or result.state == "unknown"))
+            or (result.command and result.output is None)
+        ):
+            self._pending_command_outputs[call_id] = result
             return []
+        return [self._tool_result(call_id, result)]
+
+    def _tool_result(self, call_id: str, result: ToolResult) -> dict[str, Any]:
+        """最终发送时才把调用标记为已完成。"""
         self._result_ids.add(call_id)
-        return [
-            {
-                "type": "tool_result",
-                "tool_use_id": call_id,
-                "content": content,
-                "is_error": is_error,
-            }
-        ]
+        return {
+            "type": "tool_result",
+            "tool_use_id": call_id,
+            "content": result.output or result.error_message or "",
+            "is_error": {"error": True, "completed": False}.get(result.state),
+        }
 
 
 class RolloutFileTail:
@@ -307,7 +246,7 @@ class RolloutFileTail:
 class ChildProgressState:
     """单个子代理的进度状态。"""
 
-    def __init__(self, child_thread_id: str) -> None:
+    def __init__(self, child_thread_id: str, parent_thread_id: str) -> None:
         self.child_thread_id = child_thread_id
         self.state = _CHILD_DISCOVERED
         self.stop_requested = False
@@ -315,7 +254,7 @@ class ChildProgressState:
         self.wake_up = asyncio.Event()
         self.buffer: list[dict[str, Any]] = []
         self.task: asyncio.Task[None] | None = None
-        self.reader = RolloutProgressReader()
+        self.reader = RolloutProgressReader(child_thread_id, parent_thread_id)
 
     @property
     def is_completed(self) -> bool:
@@ -413,7 +352,7 @@ class SubagentProgressMonitor:
         """注册子代理并启动专属尾读任务。"""
         if not child_thread_id or child_thread_id in self._children:
             return
-        child = ChildProgressState(child_thread_id)
+        child = ChildProgressState(child_thread_id, self._parent_thread_id)
         self._children[child_thread_id] = child
         if child_thread_id in self._started_children:
             child.state = _CHILD_ACTIVE
@@ -455,7 +394,7 @@ class SubagentProgressMonitor:
                     await asyncio.wait_for(child.wake_up.wait(), self._poll_interval)
                 child.wake_up.clear()
             if child.stop_requested and not self._finished:
-                await self._read_child_progress(child, tail)
+                await self._read_child_progress(child, tail, final=True)
                 self._complete_child(child.child_thread_id)
         except Exception:
             logger.debug(
@@ -468,10 +407,12 @@ class SubagentProgressMonitor:
         self,
         child: ChildProgressState,
         tail: RolloutFileTail,
+        *,
+        final: bool = False,
     ) -> bool:
         """读取并转发一轮 rollout 进度，返回是否读到任务完成。"""
         lines = await asyncio.to_thread(tail.read_lines)
-        messages = child.reader.read_messages(lines)
+        messages = child.reader.read_messages(lines, final=final)
         if messages:
             await self._emit_child_progress(child, messages)
         return child.reader.task_completed

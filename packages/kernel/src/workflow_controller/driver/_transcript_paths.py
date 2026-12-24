@@ -12,9 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""原生会话文件与 cpx 捕获共用的路径检查。"""
+"""原生会话文件与 cpx 捕获共用的路径检查和 JSONL 读取。"""
 
+from __future__ import annotations
+
+import gzip
+import io
+import json
+import re
+import shutil
+import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from typing import BinaryIO
 
 
 def is_file(path: Path) -> bool:
@@ -36,3 +49,75 @@ def is_safe_session_id(session_id: str) -> bool:
     if Path(session_id).name != session_id:
         return False
     return not any(ch in session_id for ch in "*?[")
+
+
+def _open_jsonl(path: Path) -> BinaryIO | gzip.GzipFile:
+    """按捕获文件后缀解压，7z 只读标准输出，不在工作区解包。"""
+    if path.suffix == ".gz":
+        return gzip.open(path, "rb")
+    if path.suffix != ".7z":
+        return path.open("rb")
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    # 只读捕获同名成员，不能拼接归档中其他会话的 JSONL。
+    member = ["--", str(path.resolve()), path.stem]
+    seven_zip = shutil.which("7zz") or shutil.which("7z")
+    if seven_zip:
+        command = [seven_zip, "x", "-so", "-y", "-spd", *member]
+    elif tool := shutil.which("bsdtar"):
+        command = [tool, "-xOf", str(path.resolve()), "--", path.stem]
+    else:
+        raise OSError("Reading .jsonl.7z requires 7z, 7zz or bsdtar")
+    result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    if result.returncode:
+        raise ValueError(f"Cannot read JSONL from {path}")
+    # 7z 找不到指定成员时也可能成功退出。只在空输出时核对成员列表。
+    if seven_zip and not result.stdout:
+        listing = subprocess.run(
+            [seven_zip, "l", "-slt", "-ba", "-sccUTF-8", "-spd", *member],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=30,
+        )
+        if listing.returncode or f"Path = {path.stem}".encode() not in listing.stdout.splitlines():
+            raise ValueError(f"Cannot read JSONL from {path}")
+    return io.BytesIO(result.stdout)
+
+
+def _incomplete_tail(exc: json.JSONDecodeError | UnicodeDecodeError) -> bool:
+    """只跳过因 EOF 缺字节或缺结束符的记录，语法错误照常报告。"""
+    if isinstance(exc, UnicodeDecodeError):
+        return exc.reason == "unexpected end of data"
+    if exc.pos == len(exc.doc) or exc.msg.startswith("Unterminated string"):
+        return True
+    tail = exc.doc[exc.pos :]
+    if exc.msg == "Expecting value":
+        return tail == "-" or any(literal.startswith(tail) for literal in ("null", "true", "false"))
+    if exc.msg == r"Invalid \uXXXX escape":
+        # Python 3.12 在第四位后立即遇到 EOF 时也报告转义不完整。
+        return re.fullmatch(r"u[0-9a-fA-F]{0,4}", tail) is not None
+    if exc.msg == "Expecting ',' delimiter" and re.fullmatch(r"\.|[eE][+-]?", tail):
+        # 解析器把未写完的小数或指数视作数字后的多余字符。补一位后应能读到末尾。
+        try:
+            json.loads(exc.doc + "0")
+        except json.JSONDecodeError as retry:
+            return retry.pos == len(retry.doc)
+    return False
+
+
+def iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
+    """按顺序读完整记录；活动会话正在追加的末行留到下次再读。"""
+    with _open_jsonl(path) as stream:
+        for number, line in enumerate(stream, 1):
+            raw = line.lstrip()
+            if not raw or raw.startswith(b"#"):
+                continue
+            try:
+                row = json.loads(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                if not line.endswith(b"\n") and raw.startswith(b"{") and _incomplete_tail(exc):
+                    return
+                raise ValueError(f"Invalid JSONL at {path}, line {number}") from exc
+            if not isinstance(row, dict):
+                raise ValueError(f"Expected JSON object at {path}, line {number}")
+            yield row

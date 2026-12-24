@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     from workflow_controller.driver.hooks import DriverHooks
     from workflow_controller.driver.opencode.gate import PerQueryGate
     from workflow_controller.driver.provider_env_builder import ProviderSettings
+    from workflow_controller.driver.transcript_types import RawInteraction, TranscriptContext
     from workflow_controller.session.events import Event
 
 logger = logging.getLogger(__name__)
@@ -276,6 +277,14 @@ class OpenCodeDriver(CLIDriverBase):
     """Runs the opencode agent via the `opencode run` CLI (subprocess)."""
 
     provider_env_builder = _OpenCodeProviderEnvBuilder()
+
+    @classmethod
+    @override
+    def read_session(cls, ctx: TranscriptContext) -> list[RawInteraction]:
+        """只读解析 OpenCode 会话记录。"""
+        from workflow_controller.driver.opencode.transcript import read_session
+
+        return read_session(ctx)
 
     def __init__(
         self,
